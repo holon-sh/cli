@@ -48,7 +48,7 @@ import (
 const (
 	ContractFile = "holon-contract.json"
 	unversioned  = "0.0.0"
-	readingHint  = "holon starts the app to read its functions, without its environment and secrets. Connect to other services when a function runs, not before. If the project only calls apps, give its entry another name than server."
+	readingHint  = "holon starts the app to read its functions, without its environment and secrets. Connect to other services when a function runs, not before. If the project only calls apps, give its entry another name than app or server."
 )
 
 type (
@@ -274,6 +274,7 @@ type preparedSource struct {
 	read          func() error // reads its functions, once
 }
 
+func (s *preparedSource) file() string     { return filepath.Join(s.origin, s.entry) }
 func (s *preparedSource) target() string   { return entryTargets[filepath.Ext(s.entry)] }
 func (s *preparedSource) language() string { return string(slots[s.target()].language) }
 
@@ -442,14 +443,14 @@ func runGo(ctx context.Context, s *preparedSource, o Options) (*Served, error) {
 		return nil, err
 	}
 	defer os.RemoveAll(dir)
-	server := filepath.Join(dir, "server")
+	server, main := filepath.Join(dir, "server"), filepath.Dir(s.file())
 	var stderr bytes.Buffer
 	build := func(overlay string) error {
-		if err := checkGoMod(ctx, program, s.origin, overlay); err != nil {
+		if err := checkGoMod(ctx, program, s.origin, s.entry, overlay); err != nil {
 			return err
 		}
 		stderr.Reset()
-		if err := commandenv.RunStreaming(ctx, s.origin, program, []string{"build", "-buildmode=exe", "-overlay=" + overlay, "-o", server, "."}, append(os.Environ(), hermetic...), io.Discard, &stderr); err != nil {
+		if err := commandenv.RunStreaming(ctx, main, program, []string{"build", "-buildmode=exe", "-overlay=" + overlay, "-o", server, "."}, append(os.Environ(), hermetic...), io.Discard, &stderr); err != nil {
 			return fmt.Errorf("%s: %w\n%s", s.origin, err, &stderr)
 		}
 		return nil
@@ -671,7 +672,8 @@ func Check(ctx context.Context, c Consumer, options Options) error {
 		switch language {
 		case "go":
 			spec = appcheck.Spec{Checker: appcheck.GoVet, Program: "go"}
-			if err := checkGoMod(ctx, spec.Program, dir, ""); err != nil {
+			_, entry := SplitSource(c.Server.Dir)
+			if err := checkGoMod(ctx, spec.Program, dir, entry, ""); err != nil {
 				return err
 			}
 		case "typescript":
@@ -1340,7 +1342,7 @@ func (p *preparer) resolve(ctx context.Context, source Source) (*Document, error
 	switch server := source.Server.(type) {
 	case Path:
 		dep := p.paths[server.Dir]
-		if i := slices.IndexFunc(p.consumers, func(c *preparedConsumer) bool { return c.server != nil && c.server.origin == dep.origin }); i >= 0 {
+		if i := slices.IndexFunc(p.consumers, func(c *preparedConsumer) bool { return c.server != nil && c.server.file() == dep.file() }); i >= 0 {
 			c := p.consumers[i]
 			if p.visiting[c] {
 				return nil, fmt.Errorf("contract dependency cycle at %s", c.Name)

@@ -827,6 +827,28 @@ func TestDevAppliesProjectChanges(t *testing.T) {
 	})
 }
 
+func TestDevStartsTheNamedEntry(t *testing.T) {
+	named := func(path string) map[string]string {
+		return map[string]string{manifestFileName: "apps:\n- name: alpha\n  path: ./" + path + "\n"}
+	}
+	withReload(t, true, []map[string]string{named("alpha/server.py"), {"alpha/app.py": "helper = 1"}}, func(t *testing.T, f *reloadFixture) {
+		for _, step := range []struct{ path, line, entry string }{
+			{"alpha/app.py", "alpha: ready", "app.py"},
+			{"alpha", "keep exactly one server entry (found app.py and server.py): rename the helper", "app.py"},
+			{"alpha/server.py", "alpha: ready", "server.py"},
+		} {
+			f.save(named(step.path), step.line)
+			sent := f.reloadRequests()
+			if last := sent[len(sent)-1]; last.plan.Entry != step.entry || last.files["app.py"] == nil || last.files["server.py"] == nil {
+				t.Errorf("%s: the pod was told to start %q of %v", step.path, last.plan.Entry, last.entries)
+			}
+		}
+		if first := f.reloadRequests()[0].plan.Entry; first != "server.py" {
+			t.Errorf("the pod was first told to start %q", first)
+		}
+	})
+}
+
 func TestDevLeavesInstalledDependenciesOut(t *testing.T) {
 	installed := func(version string) map[string]string {
 		return map[string]string{"alpha/.venv/lib/mcp.py": version, "alpha/node_modules/left-pad/index.js": version, "alpha/web/node_modules/left-pad/index.js": version}
@@ -1339,6 +1361,8 @@ func TestDevReloadWithoutManifest(t *testing.T) {
 	const originOnly, teamB = "origin: " + testOrigin + "\n", "origin: team-b.holon.tools\n"
 	apps := func(name, rest string) string { return "apps:\n  - name: " + name + "\n    path: " + rest + "\n" }
 	mounted := map[string]string{manifestFileName: apps("orders", "apps/orders\n    mount: /custom")}
+	shared := pythonApp("shared", "alpha", "")
+	shared["shared/worker.py"] = shared["shared/server.py"]
 	for _, tc := range []struct {
 		name, dir, serving string
 		args               []string
@@ -1378,6 +1402,10 @@ func TestDevReloadWithoutManifest(t *testing.T) {
 		{
 			name: "an app's own folder follows its new name", dir: "alpha", files: []map[string]string{{manifestFileName: apps("alpha", "alpha")}, pythonApp("alpha", "alpha", "")}, serving: "alpha linear",
 			steps: []step{{files: map[string]string{manifestFileName: apps("renamed", "alpha")}, serving: "linear renamed"}},
+		},
+		{
+			name: "a folder of several apps runs each of them", dir: "shared", files: []map[string]string{{manifestFileName: apps("alpha", "shared/server.py")}, shared}, serving: "alpha linear",
+			steps: []step{{files: map[string]string{manifestFileName: apps("alpha", "shared/server.py") + "  - name: beta\n    path: shared/worker.py\n"}, serving: "alpha beta linear"}}, restart: true,
 		},
 		{
 			name: "an app named on the command line and then renamed is not found by its folder", args: []string{"alpha"}, files: []map[string]string{{manifestFileName: apps("alpha", "alpha")}, pythonApp("alpha", "alpha", "")}, serving: "alpha linear",

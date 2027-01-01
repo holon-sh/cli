@@ -156,7 +156,7 @@ await apps.shop.placeOrder.start({ sku: "mug" });
 Let's say you have a server that you're still developing, and it's not in any [MCP Registry](https://modelcontextprotocol.io/registry/about) yet.
 
 ```python
-# bar/server.py
+# bar/app.py
 from mcp.server import MCPServer
 
 server = MCPServer("com.example/bar", version="0.1.0", description="Example Bar")
@@ -170,7 +170,7 @@ def greet(name: str) -> str:
 Pass its entry file with `-s`.
 
 ```sh
-holon types check foo -s bar/server.py
+holon types check foo -s bar/app.py
 ```
 
 <details open>

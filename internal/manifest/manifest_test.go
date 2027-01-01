@@ -15,8 +15,8 @@ func TestDiscoverApps(t *testing.T) {
 		return "module example.com/" + name + "\n\ngo 1.27.0\n\nrequire github.com/" + sdk + "\n"
 	}
 	project := map[string]string{
-		"package.json":  `{"name":"@acme/orders_api","dependencies":{"@modelcontextprotocol/server":"^2.6.0"}}`,
-		"src/server.ts": "",
+		"package.json": `{"name":"@acme/orders_api","dependencies":{"@modelcontextprotocol/server":"^2.6.0"}}`,
+		"src/app.ts":   "",
 	}
 	for _, tc := range []struct {
 		name, dir     string
@@ -29,13 +29,13 @@ func TestDiscoverApps(t *testing.T) {
 		{name: "a bare descriptor name", dir: "checkout-1", files: map[string]string{"server.json": descriptor("billing")}, want: "billing:."},
 		{name: "a folder names an app whose descriptor cannot", dir: "my-app", files: map[string]string{"server.json": descriptor("io.github.acme/auth")}, want: "my-app:."},
 		{name: "a reserved name", dir: "auth", files: map[string]string{"server.json": descriptor("io.github.acme/auth")}, wantErr: "cannot derive a valid app name"},
-		{name: "an app in a folder of an app without a descriptor", dir: "orders", files: map[string]string{"other/server.json": descriptor("io.github.acme/other"), "package.json": project["package.json"], "src/server.ts": ""}, wantErr: "list the ones to run"},
+		{name: "an app in a folder of an app without a descriptor", dir: "orders", files: map[string]string{"other/server.json": descriptor("io.github.acme/other"), "package.json": project["package.json"], "src/app.ts": ""}, wantErr: "list the ones to run"},
 		{name: "a symlinked descriptor", dir: "orders", files: map[string]string{"real.json": descriptor("io.github.acme/orders")}, links: map[string]string{"server.json": "real.json"}, wantErr: "regular file"},
 		{
 			name: "only folders that are apps", dir: "project", want: "alpha:alpha beta:beta delta:delta gamma:gamma",
 			files: map[string]string{
 				"alpha/server.json":        descriptor("io.github.acme/alpha"),
-				"beta/server.py":           "",
+				"beta/app.py":              "",
 				"beta/server.go":           "",
 				"beta/pyproject.toml":      "[project]\ndependencies = [\"holon-sh==0.0.1\"]\n",
 				"dist/server.js":           "import { McpServer } from \"@modelcontextprotocol/server\";\n",
@@ -45,7 +45,7 @@ func TestDiscoverApps(t *testing.T) {
 				"tool/package.json":        `{"dependencies":{"@modelcontextprotocol/server":"^2.6.0"}}`,
 				"plain/server.go":          "package main\n",
 				"plain/go.mod":             "module example.com/plain\n\ngo 1.27.0\n",
-				"gamma/server.go":          "package main\n",
+				"gamma/app.go":             "package main\n",
 				"gamma/go.mod":             goMod("gamma", "holon-sh/sdk-go v0.0.1"),
 				"delta/server.go":          "package main\n",
 				"delta/go.mod":             goMod("delta", "modelcontextprotocol/go-sdk v1.9.1"),

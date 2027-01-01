@@ -24,17 +24,19 @@ import (
 	"github.com/holon-sh/cli/internal/clientutil"
 	"github.com/holon-sh/cli/internal/manifest"
 	"github.com/holon-sh/protocol"
+	"github.com/holon-sh/protocol/recipe"
 )
 
 const (
-	appsHelp = "APP is an app in holon.yaml (or -f FILE), else the app in this folder or in ./APP. " +
-		"APP=SOURCE names an app's source: a directory, an MCP Registry server version URL, or an https MCP endpoint. " +
-		"Without APP arguments, every app in holon.yaml runs, or without apps in holon.yaml the app in this folder or every app in the folders in it. An app is a folder with a server.go, server.py, server.ts or server.js and a go.mod, pyproject.toml or package.json that depends on an MCP server SDK.\n\n" +
-		"An app keeps the access rule and registries its session already has. " +
-		"A new app requires sign-in, or is public on an installation without an identity provider; holon access set changes it."
 	singleDevelopmentSession = "Without --env or --session, it targets the development session that runs the app."
 	egressAllApps            = "*"
 )
+
+var appsHelp = "APP is an app in holon.yaml (or -f FILE), else the app in this folder or in ./APP. " +
+	"APP=SOURCE names an app's source: a directory or the entry file in it, an MCP Registry server version URL, or an https MCP endpoint. " +
+	"Without APP arguments, every app in holon.yaml runs, or without apps in holon.yaml the app in this folder or every app in the folders in it. An app is a folder with an entry file (" + strings.Join(recipe.Entries, ", ") + ") and a go.mod, pyproject.toml or package.json that depends on an MCP server SDK.\n\n" +
+	"An app keeps the access rule and registries its session already has. " +
+	"A new app requires sign-in, or is public on an installation without an identity provider; holon access set changes it."
 
 var remoteURL = regexp.MustCompile(`^(?:[^/?#]*://)?(?:[^/?#]*@)?([^/?#]*)`)
 

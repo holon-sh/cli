@@ -15,6 +15,7 @@ import (
 	"maps"
 	"net/url"
 	"os"
+	"path"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -52,7 +53,6 @@ var (
 	ErrNoServer       = errors.New("has no server to read outside holon dev and holon deploy, which read it from the installation: make it a path app in holon.yaml, name its source with -s, or give it a published version or url in server.json")
 	NodePackages      = map[string]string{TargetTS: "holon-sh", TargetUI: "holon-ui"}
 	Manifests         = map[string]string{TargetTS: "package.json", TargetUI: "package.json", TargetPy: "pyproject.toml", TargetGo: "go.mod"}
-	entryFiles        = []string{"server.py", "src/server.py", "server.ts", "src/server.ts", "server.js", "src/server.js", "server.go"}
 	entryTargets      = map[string]string{".py": TargetPy, ".ts": TargetTS, ".js": TargetTS, ".go": TargetGo}
 	serverNamePattern = regexp.MustCompile(`^[a-zA-Z0-9.-]+/[a-zA-Z0-9._-]+$`)
 	variableName      = regexp.MustCompile(`^[A-Z][A-Z0-9_]*$`)
@@ -212,7 +212,8 @@ func readOptional(p string) ([]byte, error) {
 	return data, err
 }
 
-func Descriptor(dir string) (*mcpregistry.Descriptor, error) {
+func Descriptor(source string) (*mcpregistry.Descriptor, error) {
+	dir, _ := SplitSource(source)
 	p := filepath.Join(dir, "server.json")
 	data, err := readOptional(p)
 	if err != nil || data == nil {
@@ -227,7 +228,7 @@ func Descriptor(dir string) (*mcpregistry.Descriptor, error) {
 
 func SourceEntry(root string) (string, error) {
 	var entry string
-	for _, name := range entryFiles {
+	for _, name := range recipe.Entries {
 		p := filepath.Join(root, name)
 		info, err := os.Lstat(p)
 		if errors.Is(err, fs.ErrNotExist) {
@@ -240,11 +241,30 @@ func SourceEntry(root string) (string, error) {
 			return "", fmt.Errorf("server entry must be a regular file: %s", p)
 		}
 		if entry != "" {
-			return "", fmt.Errorf("keep exactly one server entry (found %s and %s)", entry, name)
+			return "", fmt.Errorf("keep exactly one server entry (found %s and %s): rename the helper, or name the entry in the app's path in holon.yaml", entry, name)
 		}
 		entry = name
 	}
 	return entry, nil
+}
+
+// SplitSource returns the folder of the app at p, and its entry if p names that file instead of the folder. The folder is then
+// the one that holds the entry, or that holds src for an entry in recipe.Entries. If Holon does not run that one from source,
+// it is the nearest one with a server.json or a manifest of the entry's language, if any.
+func SplitSource(p string) (root, entry string) {
+	if !IsFile(p) {
+		return p, ""
+	}
+	root = filepath.Dir(p)
+	manifest := findUp(root, "server.json", Manifests[entryTargets[filepath.Ext(p)]])
+	if filepath.Base(root) == "src" && slices.Contains(recipe.Entries, "src/"+filepath.Base(p)) {
+		root = filepath.Dir(root)
+	}
+	if manifest != "" && !RunsFromSource(root) {
+		root = filepath.Dir(manifest)
+	}
+	entry, _ = filepath.Rel(root, p)
+	return root, filepath.ToSlash(entry)
 }
 
 func serverEntry(p string) (root, entry string, err error) {
@@ -258,37 +278,43 @@ func serverEntry(p string) (root, entry string, err error) {
 			return "", "", fmt.Errorf("%s: %w", p, err)
 		}
 		if entry == "" {
-			return "", "", fmt.Errorf("%s has no server entry: expected one of %s", p, strings.Join(entryFiles, ", "))
+			return "", "", fmt.Errorf("%s has no server entry: expected one of %s, or the entry named in the app's path", p, strings.Join(recipe.Entries, ", "))
 		}
 	} else {
 		if !info.Mode().IsRegular() {
 			return "", "", fmt.Errorf("server entry must be a regular file: %s", p)
 		}
-		root, entry = filepath.Dir(p), filepath.Base(p)
-		if filepath.Base(root) == "src" {
-			root, entry = filepath.Dir(root), "src/"+entry
+		root, entry = SplitSource(p)
+		target := entryTargets[filepath.Ext(entry)]
+		if target == "" {
+			return "", "", fmt.Errorf("%s cannot be an app's entry: name a .py, .ts, .js or .go file", p)
 		}
-		if !slices.Contains(entryFiles, entry) {
-			return "", "", fmt.Errorf("%s is not a server entry: expected one of %s", p, strings.Join(entryFiles, ", "))
+		if target == TargetPy && strings.Contains(strings.TrimSuffix(entry, ".py"), ".") {
+			return "", "", fmt.Errorf("%s cannot be an app's entry: Python imports %s as a module, whose name has no dots", p, entry)
 		}
 	}
-	return root, filepath.ToSlash(entry), nil
+	return root, entry, nil
 }
 
-// AppConsumer reads what the project in dir calls and, if it is an app, where its server is. Whether it is one is known from
-// the project's list of apps or from how holon dev finds them, so its source does not have to tell.
-func AppConsumer(name, dir string, app bool) (*Consumer, error) {
+// AppConsumer reads what the project at source calls and, if it is an app, where its server is. Whether it is one is known
+// from the project's list of apps or from how holon dev finds them, so its source does not have to tell.
+func AppConsumer(name, source string, app bool) (*Consumer, error) {
+	dir, entry := SplitSource(source)
 	targets, err := DeclaredTargets(dir)
 	if err != nil {
 		return nil, err
 	}
-	entry, err := SourceEntry(dir)
-	if err != nil {
-		return nil, fmt.Errorf("%s: %w", dir, err)
+	if entry == "" {
+		if entry, err = SourceEntry(dir); err != nil {
+			return nil, fmt.Errorf("%s: %w", dir, err)
+		}
 	}
 	var own Path
 	if entry != "" && app {
-		own = Path{Dir: dir}
+		own.Dir = source
+		if _, _, err = serverEntry(source); err != nil {
+			return nil, err
+		}
 	}
 	if len(targets) == 0 && own.Dir == "" {
 		return nil, nil
@@ -464,7 +490,7 @@ func AddPackageMember(data []byte, object, name, value string) ([]byte, error) {
 
 // RunsFromSource reports whether Holon runs dir's server entry: its project depends on an MCP server SDK, or can't be read.
 func RunsFromSource(dir string) bool {
-	return slices.ContainsFunc(entryFiles, func(entry string) bool {
+	return slices.ContainsFunc(recipe.Entries, func(entry string) bool {
 		if _, err := os.Lstat(filepath.Join(dir, entry)); err != nil {
 			return false
 		}
@@ -483,15 +509,15 @@ func RunsFromSource(dir string) bool {
 	})
 }
 
-// checkGoMod refuses a module outside dir in place of a required one, because a deploy uploads dir alone.
-func checkGoMod(ctx context.Context, program, dir, overlay string) error {
+// checkGoMod refuses a module outside dir in place of one that entry's package uses, because a deploy uploads dir alone.
+func checkGoMod(ctx context.Context, program, dir, entry, overlay string) error {
 	const replaced = `{{with .Module}}{{with .Replace}}{{if and $.Module.Dir (not .Version)}}{{$.Module.Path}}{{"\t"}}{{.Path}}{{"\t"}}{{$.Module.Dir}}{{end}}{{end}}{{end}}`
 	root, err := filepath.Abs(dir)
 	if err != nil || !IsFile(filepath.Join(dir, "go.mod")) {
 		return err
 	}
 	var stdout, stderr bytes.Buffer
-	if err := commandenv.RunStreaming(ctx, dir, program, []string{"list", "-e", "-deps", "-overlay=" + overlay, "-f", replaced, "."}, append(os.Environ(), hermetic...), &stdout, &stderr); err != nil {
+	if err := commandenv.RunStreaming(ctx, dir, program, []string{"list", "-e", "-deps", "-overlay=" + overlay, "-f", replaced, "./" + path.Dir(entry)}, append(os.Environ(), hermetic...), &stdout, &stderr); err != nil {
 		return fmt.Errorf("%s: %w\n%s", dir, err, &stderr)
 	}
 	for line := range strings.Lines(stdout.String()) {

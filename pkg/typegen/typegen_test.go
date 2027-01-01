@@ -88,7 +88,7 @@ func ordersMetadata() *Metadata {
 func writeProvider(t *testing.T, root, name string) {
 	t.Helper()
 	testfiles.Write(t, root, map[string]string{
-		"server.py":   pythonProvider,
+		"app.py":      pythonProvider,
 		"server.json": string(mustJSON(t, map[string]any{"name": "example.com/" + name, "version": "1.0.0", "description": name})),
 	})
 }
@@ -771,6 +771,7 @@ func TestResolveDocumentReadsCommittedContracts(t *testing.T) {
 		openAPI     = `{"openapi":"3.1.0","info":{"title":"Pets","version":"1.0.0"},"servers":[{"url":"https://pets.example.test"}],"paths":{"/pets/{id}":{"get":{"operationId":"getPet","parameters":[{"name":"id","in":"path","required":true,"schema":{"type":"string"}}],"responses":{"200":{"description":"ok","content":{"application/json":{"schema":{"type":"object","properties":{"name":{"type":"string"}},"required":["name"]}}}}}}}}}`
 	)
 	contract := string(mustJSON(t, ordersMetadata()))
+	helper := strings.Replace(pythonProvider, `"provider"`, `"example.com/orders", version="1.0.0", description="Orders"`, 1)
 	for _, tc := range []struct {
 		name, source, runtime string
 		files                 map[string]string
@@ -778,7 +779,13 @@ func TestResolveDocumentReadsCommittedContracts(t *testing.T) {
 		want                  string
 	}{
 		{name: "a nested Python server entry", source: "nested/src/server.py", runtime: "python", files: map[string]string{"nested/src/server.py": pythonProvider, "nested/server.json": descriptor}, want: "read"},
-		{name: "a non-server Python file", source: "nested/src/main.py", files: map[string]string{"nested/src/main.py": pythonProvider, "nested/server.json": descriptor}, want: "server"},
+		{name: "a named entry that imports the server", source: "nested/src/main.py", runtime: "python", files: map[string]string{"nested/src/app.py": pythonProvider, "nested/src/main.py": "from src.app import server\n", "nested/server.json": descriptor}, want: "read"},
+		{name: "a named entry beside another", source: "app.py", runtime: "python", files: map[string]string{"app.py": pythonProvider, "server.py": pythonProvider, "server.json": descriptor}, want: "read"},
+		{name: "a file that cannot be an entry", source: "notes.txt", files: map[string]string{"notes.txt": "", "server.json": descriptor}, want: "name a .py, .ts, .js or .go file"},
+		{name: "a Python entry that no import can name", source: "v1.0/main.py", files: map[string]string{"v1.0/main.py": "", "server.json": descriptor}, want: "Python imports v1.0/main.py as a module"},
+		{name: "a folder with a requirements.txt", source: "orders", runtime: "python", files: map[string]string{"orders/requirements.txt": "mcp\n", "orders/src/server.py": "from src.helper import server\n", "orders/src/helper.py": helper}, want: "read"},
+		{name: "the entry of a folder with a requirements.txt", source: "orders/src/server.py", runtime: "python", files: map[string]string{"orders/requirements.txt": "mcp\n", "orders/src/server.py": "from src.helper import server\n", "orders/src/helper.py": helper}, want: "read"},
+		{name: "the entry of a folder with a requirements.txt below a pyproject.toml", source: "orders/src/server.py", runtime: "python", files: map[string]string{"pyproject.toml": "", "orders/requirements.txt": "mcp\n", "orders/src/server.py": "from src.helper import server\n", "orders/src/helper.py": helper}, want: "read"},
 		{name: "a directory without a server entry", source: "none", files: map[string]string{"none/package.json": "{}"}, want: "no server entry"},
 		{name: "a missing path", source: "missing", want: "no such file"},
 		{name: "a server whose package is missing", source: "server.ts", runtime: "typescript", files: map[string]string{"server.ts": uninstalled, "server.json": descriptor}, want: "better-sqlite3 is not installed"},
@@ -1295,31 +1302,36 @@ func TestGoBuildIsolation(t *testing.T) {
 		"app/kit/go.mod": kit, "app/kit/kit.go": "package kit\n", "app/alt.mod": mod + "replace example.com/kit => ../kit\n",
 		"app/server.go":        "package main\n\nimport _ \"example.com/kit\"\n\nfunc main() {}\n",
 		"app/nested/server.go": "package main\n\nimport _ \"example.com/kit\"\n\nfunc main() {}\n",
-		"py/pyproject.toml":    "[project]\nname = \"orders_api\"\n[tool.uv]\ndev-dependencies = \"mistyped\"\n",
+		"app/cmd/main.go":      "package main\n\nimport _ \"example.com/app/lib\"\n\nfunc main() {}\n", "app/lib/lib.go": "package lib\n\nimport _ \"example.com/kit\"\n",
+		"app/tools/main.go": "package main\n\nfunc main() {}\n",
+		"py/pyproject.toml": "[project]\nname = \"orders_api\"\n[tool.uv]\ndev-dependencies = \"mistyped\"\n",
 	})
 	if got := ProjectName(filepath.Join(root, "py")); got != "orders-api" {
 		t.Fatalf("ProjectName = %q, want orders-api", got)
 	}
 	ok(t, os.Symlink("../kit", filepath.Join(app, "linked")))
 	for _, tc := range []struct {
-		name, replace, flags string
-		builds               bool
+		name, replace, flags, entry string
+		builds                      bool
 	}{
-		{"module in the app", "replace example.com/kit => ./kit\n", "", true},
-		{"module outside the app", "replace example.com/kit => ../kit\n", "", false},
-		{"linked module outside the app", "replace example.com/kit => ./linked\n", "", false},
-		{"module by a path outside the app", "replace example.com/kit => ../app/kit\n", "", false},
-		{"unused module outside the app", "replace example.com/kit => ./kit\nreplace example.com/kit v0.0.1 => ../kit\n", "", true},
-		{"module of a workspace", "", "", false},
-		{"module of another go.mod", "", "-modfile=alt.mod", false},
+		{"module in the app", "replace example.com/kit => ./kit\n", "", "", true},
+		{"module outside the app", "replace example.com/kit => ../kit\n", "", "", false},
+		{"module outside the app that the named entry reaches", "replace example.com/kit => ../kit\n", "", "cmd/main.go", false},
+		{"module outside the app that only another package imports", "replace example.com/kit => ../kit\n", "", "tools/main.go", true},
+		{"linked module outside the app", "replace example.com/kit => ./linked\n", "", "", false},
+		{"module by a path outside the app", "replace example.com/kit => ../app/kit\n", "", "", false},
+		{"unused module outside the app", "replace example.com/kit => ./kit\nreplace example.com/kit v0.0.1 => ../kit\n", "", "", true},
+		{"module of a workspace", "", "", "", false},
+		{"module of another go.mod", "", "-modfile=alt.mod", "", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			put(t, app, "go.mod", mod+tc.replace)
 			t.Setenv("GOFLAGS", tc.flags)
-			if err := Check(t.Context(), Consumer{Dir: app, Targets: []string{TargetGo}}, Options{}); (err == nil) != tc.builds {
+			source := Path{Dir: filepath.Join(app, tc.entry)}
+			if err := Check(t.Context(), Consumer{Dir: app, Targets: []string{TargetGo}, Server: source}, Options{}); (err == nil) != tc.builds {
 				t.Errorf("Check = %v, want success %t", err, tc.builds)
 			}
-			if _, err := Findings(t.Context(), Path{Dir: app}, Options{}); err == nil || strings.Contains(err.Error(), "the server exited before it listed its catalog") != tc.builds {
+			if _, err := Findings(t.Context(), source, Options{}); err == nil || strings.Contains(err.Error(), "the server exited before it listed its catalog") != tc.builds {
 				t.Errorf("Findings = %v, want a build %t", err, tc.builds)
 			}
 		})

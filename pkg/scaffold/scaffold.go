@@ -83,7 +83,7 @@ func (p Project) Check() error {
 			return err
 		}
 		if pkg.Launches() {
-			return fmt.Errorf("%s's package.json has main or a start script, which Holon would run instead of server.ts; create the app in its own directory instead, such as holon init %s", base, beside)
+			return fmt.Errorf("%s's package.json has main or a start script, which Holon would run instead of app.ts; create the app in its own directory instead, such as holon init %s", base, beside)
 		}
 	}
 	var conflicts []string

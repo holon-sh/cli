@@ -37,7 +37,7 @@ func TestInImage(t *testing.T) {
 			testfiles.Write(t, dir, tc.files)
 			testfiles.Write(t, environment, map[string]string{"lib/python3.13/site-packages/a.py": ""})
 			testfiles.OK(t, os.Symlink(environment, filepath.Join(dir, ".venv")))
-			r, err := recipe.Read(os.DirFS(dir), recipe.Development)
+			r, err := recipe.Read(os.DirFS(dir), "", recipe.Development)
 			testfiles.OK(t, err)
 			spec := inImage(dir, r)
 			command := strings.Join(append([]string{spec.Program}, arguments(dir, spec, "cache")...), " ")

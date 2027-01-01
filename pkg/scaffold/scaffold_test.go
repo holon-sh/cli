@@ -25,7 +25,7 @@ func TestWriteBesideAProject(t *testing.T) {
 	testfiles.OK(t, project.Check())
 	created, changed, notes, err := project.Write()
 	testfiles.OK(t, err)
-	if !slices.Contains(created, "server.py") || slices.Contains(created, ".python-version") || !slices.Equal(changed, []string{".gitignore", "package.json"}) {
+	if !slices.Contains(created, "app.py") || slices.Contains(created, ".python-version") || !slices.Equal(changed, []string{".gitignore", "package.json"}) {
 		t.Errorf("created %v, changed %v", created, changed)
 	}
 	if ignore := testfiles.Read(t, dir, ".gitignore"); !strings.HasPrefix(ignore, ".venv\n__pycache__/\n") || len(notes) != 1 {
@@ -65,7 +65,7 @@ func TestWriteScaffoldsAnAppInEachLanguage(t *testing.T) {
 			dir := filepath.Join(t.TempDir(), "orders")
 			created, _, _, err := (Project{Dir: dir, Language: lang, Name: "io.github.acme/orders"}).Write()
 			testfiles.OK(t, err)
-			if server := testfiles.Read(t, dir, "server."+lang); slices.Contains(created, "server.json") || !strings.Contains(server, `"io.github.acme/orders"`) || !strings.Contains(server, `"The orders app"`) {
+			if server := testfiles.Read(t, dir, "app."+lang); slices.Contains(created, "server.json") || !strings.Contains(server, `"io.github.acme/orders"`) || !strings.Contains(server, `"The orders app"`) {
 				t.Fatalf("created %v with server:\n%s", created, server)
 			}
 			switch lang {
@@ -73,7 +73,7 @@ func TestWriteScaffoldsAnAppInEachLanguage(t *testing.T) {
 				testfiles.Write(t, dir, map[string]string{
 					"go.mod": strings.Replace(testfiles.Read(t, "../..", "go.mod"), "module github.com/holon-sh/cli\n", "module example.com/orders\n", 1),
 					"go.sum": testfiles.Read(t, "../..", "go.sum"),
-					"server_test.go": `package main
+					"app_test.go": `package main
 import "testing"
 import "github.com/holon-sh/sdk-go/holontest"
 func TestGreet(t *testing.T) {
@@ -90,7 +90,7 @@ func TestGreet(t *testing.T) {
 				if pkg := testfiles.Read(t, dir, "package.json"); !strings.Contains(pkg, `"holon-sh"`) || !strings.Contains(pkg, `"@modelcontextprotocol/server"`) || strings.Contains(pkg, `"zod"`) {
 					t.Errorf("ts package.json:\n%s", pkg)
 				}
-				for _, remove := range []string{"server.ts", "vite.config.ts", "ui"} {
+				for _, remove := range []string{"app.ts", "vite.config.ts", "ui"} {
 					testfiles.OK(t, os.RemoveAll(filepath.Join(dir, remove)))
 				}
 				testfiles.OK(t, os.Symlink(nodeModules, filepath.Join(dir, "node_modules")))

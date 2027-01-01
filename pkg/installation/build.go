@@ -55,7 +55,7 @@ type manifestSpec struct {
 	discovers         bool
 	startDir          string // where the search for file began; empty if a file was named
 	watchManifestDirs []string
-	defaultApp        string
+	defaultApps       []manifest.App
 	implicitApps      bool
 	sources           []manifestApp
 }
@@ -136,7 +136,7 @@ func (p *manifestSpec) selectApps(args []string) ([]string, error) {
 		app := manifestApp{Name: source.Alias}
 		switch server := source.Server.(type) {
 		case typegen.Path:
-			app.Path = server.Dir
+			app.Path, app.Entry = typegen.SplitSource(server.Dir)
 		case typegen.Registry:
 			app.registry = new(protocol.RegistryRef(server))
 		case typegen.Endpoint:
@@ -149,8 +149,10 @@ func (p *manifestSpec) selectApps(args []string) ([]string, error) {
 	if err := p.discover(names); err != nil {
 		return nil, err
 	}
-	if p.implicitApps = len(args) == 0; p.implicitApps && p.defaultApp != "" {
-		names = []string{p.defaultApp}
+	if p.implicitApps = len(args) == 0; p.implicitApps {
+		for _, app := range p.defaultApps {
+			names = append(names, app.Name)
+		}
 	}
 	for _, name := range names {
 		if _, err := p.app(name); err != nil {
@@ -212,10 +214,8 @@ func resolveManifest(ctx context.Context, options buildOptions, manifest manifes
 		}
 		switch {
 		case app.Path != "":
-			if info, statErr := os.Stat(app.Path); statErr != nil {
-				return manifestSpec{}, fmt.Errorf("%s path: %w", app.Name, statErr)
-			} else if !info.IsDir() {
-				return manifestSpec{}, fmt.Errorf("%s path must be a directory", app.Name)
+			if _, err := os.Stat(app.Path); err != nil {
+				return manifestSpec{}, fmt.Errorf("%s path: %w", app.Name, err)
 			}
 			if app.resolved.descriptor, err = mcpregistry.ReadDescriptor(filepath.Join(app.Path, "server.json")); errors.Is(err, os.ErrNotExist) {
 				err = nil
@@ -420,7 +420,7 @@ func lockSources(manifest manifestSpec) (func(), error) {
 }
 
 func pathAppConsumer(app manifestApp) (*typegen.Consumer, error) {
-	c, err := typegen.AppConsumer(app.Name, app.Path, true)
+	c, err := typegen.AppConsumer(app.Name, app.Source(), true)
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", app.Name, err)
 	}
@@ -450,7 +450,7 @@ func uploadManifest(ctx context.Context, resolved manifestSpec, deployed []proto
 				continue
 			}
 			app.resolved.Port, app.resolved.Source = 0, true
-			steps, _ := recipe.Read(os.DirFS(app.Path), recipe.Development)
+			steps, _ := recipe.Read(os.DirFS(app.Path), app.Entry, recipe.Development)
 			idx := slices.IndexFunc(deployed, func(d protocol.App) bool { return d.Name == app.Name && d.Source })
 			var prev string
 			if idx >= 0 {
@@ -645,6 +645,13 @@ func snapshotSource(app manifestApp, destination string) (string, error) {
 }
 
 func checkSourceEntry(app manifestApp, root string) error {
+	if app.Entry != "" && !app.resolved.stdio {
+		if typegen.IsFile(filepath.Join(root, app.Entry)) {
+			return nil
+		}
+		_, err := recipe.Read(os.DirFS(root), app.Entry, recipe.Development)
+		return fmt.Errorf("%s: %w", app.Name, err)
+	}
 	entry, err := typegen.SourceEntry(root)
 	if err != nil {
 		return err
@@ -658,7 +665,7 @@ func checkSourceEntry(app manifestApp, root string) error {
 		refused = pkg.Launches()
 	}
 	if refused {
-		return fmt.Errorf("%s: holon dev and holon deploy run an app from a server.go, server.py, server.ts or server.js entry; ship it as an image: app", app.Name)
+		return fmt.Errorf("%s: holon dev and holon deploy run an app from its entry file (%s); name it in the app's path, or ship it as an image: app", app.Name, strings.Join(recipe.Entries, ", "))
 	}
 	return nil
 }

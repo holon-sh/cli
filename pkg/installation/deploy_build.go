@@ -47,7 +47,7 @@ func deploySources(ctx context.Context, apps []manifestApp, deployed []protocol.
 		if err != nil {
 			return err
 		}
-		if _, err := recipe.Read(os.DirFS(root), recipe.Deployment); err != nil {
+		if _, err := recipe.Read(os.DirFS(root), app.Entry, recipe.Deployment); err != nil {
 			return fmt.Errorf("%s: %w; ship it as an image: app", app.Name, err)
 		}
 		sources[app.Name] = &sourceBuild{app: app, root: root, fingerprint: fp}
@@ -131,7 +131,7 @@ func buildSourceApp(ctx context.Context, upload *imageUpload, src *sourceBuild, 
 	if err != nil {
 		return err
 	}
-	archive, err := packSourceArchive(ctx, files, false)
+	archive, err := packSourceArchive(ctx, files, nil)
 	if err != nil {
 		return err
 	}
@@ -156,7 +156,7 @@ func buildSourceApp(ctx context.Context, upload *imageUpload, src *sourceBuild, 
 		return fmt.Errorf("upload the source of %s: %w", app.Name, err)
 	}
 
-	spec := runtimecontract.BuildSpec{App: app.Name, SourceDigest: archive.Digest.String(), Page: true}
+	spec := runtimecontract.BuildSpec{App: app.Name, SourceDigest: archive.Digest.String(), Entry: app.Entry, Page: true}
 	if d := app.resolved.descriptor; d != nil {
 		spec.Labels = map[string]string{
 			"io.modelcontextprotocol.server.name": d.Name, ocispec.AnnotationTitle: cmp.Or(d.Title, d.Name),
