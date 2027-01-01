@@ -376,6 +376,10 @@ func TestListAndCall(t *testing.T) {
 		t.Errorf("--args with an overriding pair sent %s", got)
 	}
 	run(t, true, "call", live.URL, "read", `id="0"`)
+	testfiles.Write(t, dir, map[string]string{"server.py": "raise RuntimeError('started')\n", "server.json": descriptor("shop", `"requires":{"stock":{"url":"`+live.URL+`"}}`)})
+	run(t, false, "list", "stock")
+	run(t, false, "call", "stock", "read", "id=A-1")
+	runFails(t, "the app here requires (stock)", "list", "orders")
 }
 
 func TestCallReachesAToolTheServerDoesNotList(t *testing.T) {

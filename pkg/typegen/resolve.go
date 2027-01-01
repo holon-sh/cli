@@ -520,7 +520,7 @@ func runGo(ctx context.Context, s *preparedSource, o Options, methods []string) 
 // server.json or else in its code.
 func goConsumer(ctx context.Context, s *preparedSource, o Options) (Consumer, error) {
 	packages, sources := ownPackages(findUp(evalPath(s.origin), "go.mod"), filepath.Dir(s.file()))
-	written, err := serverJSON(s.origin)
+	written, err := ServerJSON(s.origin)
 	c := Consumer{Name: s.origin, Dir: s.origin, Targets: []string{TargetGo}, Descriptor: cmp.Or(written, writtenConfig(sources))}
 	if err != nil || len(packages) == 0 {
 		return c, err
@@ -870,7 +870,7 @@ func (l ListedTools) check(page []json.RawMessage) ([]*mcp.Tool, []Finding, erro
 // Check checks what the app in dir lists, and rules for it.
 func (s *Served) Check(dir string, rules map[string]protocol.AccessRule) ([]Finding, error) {
 	listed, findings := ListedTools{}, []Finding{}
-	if descriptor, err := serverJSON(dir); err != nil {
+	if descriptor, err := ServerJSON(dir); err != nil {
 		return nil, err
 	} else if descriptor != nil {
 		var info struct{ Name string }

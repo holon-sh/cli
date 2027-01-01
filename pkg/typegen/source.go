@@ -212,8 +212,8 @@ func readOptional(p string) ([]byte, error) {
 	return data, err
 }
 
-// serverJSON returns what the server.json in dir declares, or nil if dir has none.
-func serverJSON(dir string) (*mcpregistry.Descriptor, error) {
+// ServerJSON returns what the server.json in dir declares, or nil if dir has none.
+func ServerJSON(dir string) (*mcpregistry.Descriptor, error) {
 	p := filepath.Join(dir, "server.json")
 	d, err := mcpregistry.ReadDescriptor(p)
 	if errors.Is(err, fs.ErrNotExist) {

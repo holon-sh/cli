@@ -259,7 +259,7 @@ func (s *Served) Document(name string) (*Document, error) {
 // server information and the rest in its extension.
 func (s *Served) Descriptor(dir string) (*mcpregistry.Descriptor, error) {
 	declared, serves := cmp.Or(s.Capabilities, &mcp.ServerCapabilities{}).Extensions[appExtension]
-	d, err := serverJSON(dir)
+	d, err := ServerJSON(dir)
 	switch {
 	case d != nil && serves:
 		return nil, fmt.Errorf("%s and the app's own code, which serves the extension %s, both declare the app: keep only one of them", filepath.Join(dir, "server.json"), appExtension)
