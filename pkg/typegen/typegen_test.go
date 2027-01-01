@@ -664,8 +664,11 @@ func TestDeclarations(t *testing.T) {
 		}
 	}
 	for _, info := range []string{"", `{"name":"shop","version":"1.0.0","description":"Shop"}`, `{"name":"example.com/shop","version":"latest","description":"Shop"}`, `{"name":"example.com/shop","version":"1.0.0"}`} {
-		if d, err := (&Served{ServerInfo: json.RawMessage(info)}).Descriptor(""); err == nil {
-			t.Errorf("%s = %+v, want an error", info, d)
+		served := &Served{ServerInfo: json.RawMessage(info)}
+		must(served.Descriptor(""))(t)
+		served.Capabilities = &mcp.ServerCapabilities{Extensions: map[string]any{appExtension: map[string]any{}}}
+		if d, err := served.Descriptor(""); err == nil {
+			t.Errorf("%s with the extension = %+v, want an error", info, d)
 		}
 	}
 }
@@ -683,7 +686,8 @@ func TestConsumersAnnounceTheirManifestIdentity(t *testing.T) {
 		{"package.json", map[string]string{"package.json": node}, []string{TargetTS}, nil, Identity{"@example/checkout", "1.2.3"}},
 		{"go.mod", map[string]string{"go.mod": "module example.com/checkout\n\ngo 1.27\n\nrequire github.com/holon-sh/sdk-go v0.0.1\n"}, []string{TargetGo}, nil, Identity{"example.com/checkout", "0.0.0"}},
 		{"only manifests of declared slots", map[string]string{"package.json": `{"name":"frontend"}`, "pyproject.toml": python}, []string{TargetPy}, nil, Identity{"checkout", "2.0"}},
-		{"what its server declares first", map[string]string{"package.json": node}, []string{TargetTS}, &mcpregistry.Descriptor{Name: "example.com/checkout", Version: "3.0.0"}, Identity{"example.com/checkout", "3.0.0"}},
+		{"what its server declares first", map[string]string{"package.json": node}, []string{TargetTS}, &mcpregistry.Descriptor{Name: "example.com/checkout", Version: "3.0.0", Description: "Checkout"}, Identity{"example.com/checkout", "3.0.0"}},
+		{"a server that says only its name", map[string]string{"package.json": node}, []string{TargetTS}, &mcpregistry.Descriptor{Name: "checkout"}, Identity{"@example/checkout", "1.2.3"}},
 		{"an unnamed project", map[string]string{"package.json": `{"private":true}`}, []string{TargetTS}, nil, Identity{"app", "0.0.0"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -722,7 +726,7 @@ func TestPrepareRejectsWhatItCannotResolve(t *testing.T) {
 		unread             bool
 		sources            []Source
 	}{
-		{name: "unnamed server", sources: []Source{source("nameless")}},
+		{name: "a dependency whose server says only its name", sources: []Source{source("nameless")}, want: "declare the server's name, version and description"},
 		{name: "extraction diagnostic", sources: []Source{source("broken")}, want: "tools are registered dynamically"},
 		{name: "invalid derived alias", sources: []Source{source("odd")}},
 		{name: "duplicate alias", sources: []Source{orders, source("orders-copy")}},

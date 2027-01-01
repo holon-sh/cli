@@ -256,7 +256,7 @@ func (s *Served) Document(name string) (*Document, error) {
 }
 
 // Descriptor returns what the app in dir declares: in its server.json, or else in what it serves, which says who it is in its
-// server information and the rest in its extension.
+// server information and the rest in its extension. An app with neither may leave out who it is.
 func (s *Served) Descriptor(dir string) (*mcpregistry.Descriptor, error) {
 	declared, serves := cmp.Or(s.Capabilities, &mcp.ServerCapabilities{}).Extensions[appExtension]
 	d, err := ServerJSON(dir)
@@ -268,20 +268,21 @@ func (s *Served) Descriptor(dir string) (*mcpregistry.Descriptor, error) {
 	}
 	d = &mcpregistry.Descriptor{}
 	if err = json.Unmarshal(s.ServerInfo, d); err == nil {
-		err = validIdentity(d)
-	}
-	if err != nil {
-		return nil, fmt.Errorf("%w; declare the server's name, version and description in its MCP constructor, or add a server.json", err)
+		_, err = identityOf(d)
 	}
 	d.Packages = []mcpregistry.Package{{RegistryType: "oci", Transport: mcpregistry.Transport{Type: "streamable-http", URL: "http://localhost:3000/mcp"}}}
-	if serves {
-		app := struct {
-			Settings *[]mcpregistry.DescriptorInput `json:"settings"`
-			*mcpregistry.HolonMetadata
-		}{&d.Packages[0].Environment, &d.HolonMetadata}
-		if err := protocol.DecodeJSONNonNull([]byte(encoded(declared)), &app); err != nil {
-			return nil, fmt.Errorf("extension %s: %w", appExtension, err)
-		}
+	if !serves {
+		return d, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	app := struct {
+		Settings *[]mcpregistry.DescriptorInput `json:"settings"`
+		*mcpregistry.HolonMetadata
+	}{&d.Packages[0].Environment, &d.HolonMetadata}
+	if err := protocol.DecodeJSONNonNull([]byte(encoded(declared)), &app); err != nil {
+		return nil, fmt.Errorf("extension %s: %w", appExtension, err)
 	}
 	if d, err = d.Valid(); err == nil {
 		_, err = d.ResolvePackage(&protocol.BuildRuntime{}, false)

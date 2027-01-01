@@ -204,6 +204,14 @@ func validIdentity(d *mcpregistry.Descriptor) error {
 	return nil
 }
 
+// identityOf returns the identity for the contract of an app that declares d, and an error if d does not say who the app is.
+func identityOf(d *mcpregistry.Descriptor) (Identity, error) {
+	if err := validIdentity(d); err != nil {
+		return Identity{}, fmt.Errorf("%w; declare the server's name, version and description in its MCP constructor, or add a server.json", err)
+	}
+	return Identity{Name: d.Name, Version: d.Version}, nil
+}
+
 func readOptional(p string) ([]byte, error) {
 	data, err := os.ReadFile(p)
 	if errors.Is(err, fs.ErrNotExist) {
