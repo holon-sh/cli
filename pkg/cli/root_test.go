@@ -768,7 +768,7 @@ exec python3 "$@"
 END
 esac
 `,
-		"uvx": "#!/bin/sh\nshift\nexec python3 -m mypy \"$@\"\n",
+		"uvx": "#!/bin/sh\nshift 2\nexec python3 -m mypy \"$@\"\n",
 		"npm": npmInstall,
 	})
 	// As on macOS, the temporary directory is a symlink.

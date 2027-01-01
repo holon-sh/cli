@@ -807,7 +807,7 @@ func Check(ctx context.Context, c Consumer, options Options) error {
 			}
 			spec = appcheck.Spec{Checker: appcheck.TSC, Program: node.program}
 		case "python":
-			spec = appcheck.Spec{Checker: appcheck.Mypy, Program: "uvx", Args: []string{"mypy@2.5.0"}, Python: pythonEnvironment(dir)}
+			spec = appcheck.Spec{Checker: appcheck.Mypy, Program: "uvx", Args: []string{"--quiet", "mypy@2.5.0"}, Python: pythonEnvironment(dir)}
 		}
 		if err := appcheck.Run(ctx, dir, spec, append(os.Environ(), hermetic...), o.Stdout, o.Stderr); err != nil {
 			return fmt.Errorf("%s does not type-check against its typed contracts: %w", filepath.Base(dir), err)
