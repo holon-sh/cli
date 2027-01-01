@@ -900,7 +900,9 @@ func TestDevReadsSourcesInTheInstallationsOwnRegistry(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		f := newReloadFixture(t, true, pythonApp("orders", "orders", ""), map[string]string{manifestFileName: "apps:\n- name: orders\n  path: orders\n"})
 		f.harness.mux.HandleFunc("GET "+protocol.APIPathInfo, func(w http.ResponseWriter, _ *http.Request) {
-			writeJSON(w, protocol.Info{Installation: protocol.InstallationReference{Origin: testOrigin, UID: "test-installation"}, ImageRepositoryPrefix: "images.example/apps"})
+			info := testInfo
+			info.ImageRepositoryPrefix = "images.example/apps"
+			writeJSON(w, info)
 		})
 		f.start()
 		f.watching()

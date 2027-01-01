@@ -55,6 +55,10 @@ const (
 	servedContract     = `{"serverInfo":{"name":"example.com/alpha","version":"1","description":"alpha"},"capabilities":{"tools":{}},"lists":{"tools/list":{"pages":[{"tools":[{"name":"lookup","inputSchema":{"type":"object"}},{"name":"bind","inputSchema":{"type":"object"},"outputSchema":{"type":"object","properties":{"env":{"type":"object","properties":{"STORE_URL":{"type":"string"}}}}}},{"name":"unbind","inputSchema":{"type":"object"}}]}]}}}`
 )
 
+var testInfo = protocol.Info{
+	Installation: protocol.InstallationReference{Origin: testOrigin, UID: "test-installation"}, Version: "test", CLIProtocol: protocol.CLIProtocol,
+}
+
 // TestMain clears the credentials and selections that GitHub Actions, a Git hook or a developer's shell can set.
 func TestMain(m *testing.M) {
 	for _, entry := range os.Environ() {
@@ -90,6 +94,9 @@ func assertOrigin(t *testing.T, r *http.Request, want string) {
 	t.Helper()
 	if r.Host != want {
 		t.Errorf("request host = %q, want %q", r.Host, want)
+	}
+	if sent := r.Header.Get(protocol.HeaderCLIProtocol); want == testConsole && sent != protocol.CLIProtocol {
+		t.Errorf("%s %s was sent with protocol %q", r.Method, r.URL.Path, sent)
 	}
 }
 
@@ -369,10 +376,9 @@ func newRunHarness(t *testing.T) *runHarness {
 	}
 	h.mux.HandleFunc(protocol.APIPathInfo, func(w http.ResponseWriter, r *http.Request) {
 		assertOrigin(t, r, testHost)
-		writeJSON(w, protocol.Info{
-			Installation: protocol.InstallationReference{Origin: testOrigin, UID: "test-installation"}, Version: "test",
-			OAuth: &protocol.OAuthInfo{Issuer: issuer, CLIClientID: "cli-test"},
-		})
+		info := testInfo
+		info.OAuth = &protocol.OAuthInfo{Issuer: issuer, CLIClientID: "cli-test"}
+		writeJSON(w, info)
 	})
 	h.mux.HandleFunc("/.well-known/openid-configuration", func(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(w, map[string]any{

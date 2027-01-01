@@ -42,7 +42,7 @@ func TestLogin(t *testing.T) {
 				var revoked []string
 				var down atomic.Bool
 				rotates, validUntil := 0, map[string]time.Time{}
-				info := protocol.Info{Installation: protocol.InstallationReference{Origin: testOrigin, UID: "test-installation"}}
+				info := testInfo
 				h.mux.HandleFunc("GET "+protocol.APIPathInfo, func(w http.ResponseWriter, _ *http.Request) { writeJSON(w, info) })
 				if tc.bearer != "" {
 					info.OAuth = &protocol.OAuthInfo{Issuer: testOrigin + "/", CLIClientID: "cli-test"}
@@ -186,7 +186,7 @@ func TestMachineCredentials(t *testing.T) {
 				mux := http.NewServeMux()
 				mux.HandleFunc(protocol.APIPathInfo, func(w http.ResponseWriter, r *http.Request) {
 					assertOrigin(t, r, testHost)
-					info := protocol.Info{Installation: protocol.InstallationReference{Origin: testOrigin, UID: "test-installation"}, Version: "test"}
+					info := testInfo
 					if tc.status != 0 {
 						info.OAuth = &protocol.OAuthInfo{Issuer: "https://identity.example/realm", CLIClientID: "human-cli"}
 					}
@@ -235,14 +235,17 @@ func TestCommandsSelectAnInstallation(t *testing.T) {
 	configDelete := []string{"config", "delete", "alpha", "REGION"}
 	session, _ := protocol.SessionAudience("https://project.example", "s1")
 	const saved, none = `{"origin":"https://saved.example"}`, "none"
+	const older = `{"installation":{"origin":"https://project.example","uid":"installation"},"oauth":null,"version":"0.0.1"}`
 	for _, tc := range []struct {
-		host, resource, saved, info, moved string
-		files                              map[string]string
-		args                               []string
-		env                                map[string]string
+		host, resource, saved, info, moved, want string
+		files                                    map[string]string
+		args                                     []string
+		env                                      map[string]string
 	}{
-		{args: configDelete, host: "saved.example", info: `{"installation":{"origin":"https://other.example","uid":"installation"},"oauth":null}`},
-		{args: configDelete, host: "saved.example", moved: "https://moved.example/"},
+		{args: configDelete, host: "saved.example", info: `{"installation":{"origin":"https://other.example","uid":"installation"},"oauth":null,"cliProtocol":"` + protocol.CLIProtocol + `"}`},
+		{args: configDelete, host: "saved.example", moved: "https://moved.example/", want: "https://moved.example"},
+		{files: project, args: []string{"deploy"}, host: "project.example", info: older, want: "upgrade the installation"},
+		{files: project, args: []string{"dev"}, host: "project.example", info: older, want: "upgrade the installation"},
 		{files: project, args: configDelete, host: "project.example"},
 		{files: project, args: []string{"deploy", "--file", "other.yaml"}, host: "other.example"},
 		{files: project, args: configDelete, env: map[string]string{"HOLON_ORIGIN": "https://env.example/"}, host: "env.example"},
@@ -311,7 +314,7 @@ func TestCommandsSelectAnInstallation(t *testing.T) {
 				} else {
 					err = executeCommand(t.Context(), tc.args, nil, nil, config)
 				}
-				if contacted != tc.host || err == nil || tc.moved != "" && !strings.Contains(err.Error(), strings.TrimSuffix(tc.moved, "/")) {
+				if contacted != tc.host || err == nil || !strings.Contains(err.Error(), tc.want) {
 					t.Fatalf("contacted %q, err %v; want %q", contacted, err, tc.host)
 				}
 				if selection != none && testfiles.Read(t, config.Auth.ConfigDir, "config.json") != selection {
