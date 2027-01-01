@@ -1029,20 +1029,24 @@ func Read(ctx context.Context, source string, options Options, methods ...string
 	return runServer(ctx, toolingDir, &preparedSource{source: source, origin: origin, entry: entry}, options.defaults(), methods...)
 }
 
-// Running returns what the app that answers at location declares, and its contract.
-func Running(ctx context.Context, location string) (*mcpregistry.Descriptor, *Document, error) {
+// Running returns what the app in dir declares, which answers at location, and its contract.
+func Running(ctx context.Context, dir, location string) (*mcpregistry.Descriptor, *Document, error) {
 	limited, cancel := context.WithTimeout(ctx, serverTimeout)
 	defer cancel()
-	source := &preparedSource{origin: location, metadata: &Metadata{}}
 	served, err := listEndpoint(limited, location, runtimecontract.CatalogMethods)
-	if err == nil {
-		err = source.extract(served)
-	}
 	if err != nil {
 		return nil, nil, err
 	}
-	document, err := NewDocument(source.metadata)
-	return source.server, document, err
+	contract, err := listCatalog(served.Capabilities, served.pages)
+	var app *mcpregistry.Descriptor
+	if err == nil {
+		app, err = served.Descriptor(dir)
+	}
+	if err != nil {
+		return nil, nil, fmt.Errorf("%s: %w", location, err)
+	}
+	document, err := NewDocument(&Metadata{Identity: Identity{Name: app.Name, Version: app.Version}, Schema: contract})
+	return app, document, err
 }
 
 func Findings(ctx context.Context, c Consumer, options Options) ([]Finding, error) {

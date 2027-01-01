@@ -51,6 +51,10 @@ const (
 	}`
 )
 
+// described is a server.json with members that Holon does not read.
+var described = strings.NewReplacer(`"version": "0.9.0",`, `"version": "0.9.0", "repository": {"url": "https://github.com/holon-sh/postgres", "source": "github", "subfolder": "app"},`,
+	`"registryType": "oci",`, `"registryType": "oci", "runtimeHint": "docker",`, `"default": "30"`, `"default": "30", "format": "number"`).Replace(postgresServer)
+
 type stored struct {
 	mediaType string
 	data      []byte
@@ -98,12 +102,17 @@ func imageRegistry(t *testing.T) (image string, held map[string]stored) {
 
 func TestPublish(t *testing.T) {
 	for _, tc := range []struct {
-		name, declared, private, remote, refusal, moved, wantErr string
-		outside, stored                                          bool
+		name, declared, serverJSON, private, remote, refusal, moved, wantErr string
+		outside, stored                                                      bool
 	}{
 		{name: "an app in a public repository", declared: postgresDeclared, private: "false", stored: true},
 		{name: "an app in a private repository", declared: postgresDeclared, private: "true", stored: true},
 		{name: "an app that is deployed, in a repository that may be private", declared: postgresDeclared, remote: "https://postgres.example/mcp/postgres", stored: true},
+		{name: "an app with a server.json", serverJSON: described, private: "false", stored: true},
+		{name: "an app with a server.json that declares itself too", serverJSON: described, declared: `{}`, wantErr: "both declare the app"},
+		{name: "a server.json with a limit that Holon does not know", serverJSON: strings.Replace(described, "egress", "egres", 1), wantErr: "egres"},
+		{name: "a server.json without an image", serverJSON: strings.Replace(described, `"oci"`, `"pypi"`, 1), wantErr: "server.json must have one oci package"},
+		{name: "a remote beside a server.json", serverJSON: described, remote: "https://postgres.example/mcp/postgres", wantErr: "leave out --remote"},
 		{name: "a remote that is not public", declared: `{}`, remote: "http://127.0.0.1:3000/mcp", wantErr: "must be an HTTPS URL"},
 		{name: "a member that Holon does not know", declared: `{"egres": []}`, wantErr: "egres"},
 		{name: "a version that the registry has", declared: `{}`, refusal: "cannot publish duplicate version", stored: true, wantErr: "HTTP 400: cannot publish duplicate version"},
@@ -146,8 +155,16 @@ func TestPublish(t *testing.T) {
 				published, _ = io.ReadAll(r.Body)
 				_, _ = w.Write(published)
 			})
-			app := mcp.NewServer(&mcp.Implementation{Name: "io.github.holon-sh/postgres", Title: "Postgres", Description: "Give each Holon app its own Postgres database.", Version: "0.9.0"},
-				&mcp.ServerOptions{Capabilities: &mcp.ServerCapabilities{Extensions: map[string]any{"sh.holon/app": json.RawMessage(tc.declared)}}})
+			t.Chdir(t.TempDir())
+			info, capabilities, listed := &mcp.Implementation{Name: "io.github.holon-sh/postgres", Title: "Postgres", Description: "Give each Holon app its own Postgres database.", Version: "0.9.0"}, &mcp.ServerCapabilities{}, postgresServer
+			if tc.serverJSON != "" {
+				testfiles.Write(t, ".", map[string]string{"server.json": tc.serverJSON})
+				info, listed = &mcp.Implementation{Name: "postgres", Version: "1"}, described
+			}
+			if tc.declared != "" {
+				capabilities.Extensions = map[string]any{"sh.holon/app": json.RawMessage(tc.declared)}
+			}
+			app := mcp.NewServer(info, &mcp.ServerOptions{Capabilities: capabilities})
 			app.AddTool(&mcp.Tool{Name: "bind", InputSchema: json.RawMessage(`{"type":"object"}`)}, nil)
 			mux.Handle("/mcp", mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return app }, nil))
 			t.Setenv("ACTIONS_ID_TOKEN_REQUEST_TOKEN", "runner")
@@ -167,17 +184,17 @@ func TestPublish(t *testing.T) {
 				return
 			}
 			testfiles.OK(t, err)
-			var listed struct{ Packages []struct{ Identifier string } }
-			testfiles.OK(t, json.Unmarshal(published, &listed))
-			pinned := listed.Packages[0].Identifier
+			var packages struct{ Packages []struct{ Identifier string } }
+			testfiles.OK(t, json.Unmarshal(published, &packages))
+			pinned := packages.Packages[0].Identifier
 			_, _, contract, err := typegen.ImageDocument(t.Context(), pinned, nil)
 			if testfiles.OK(t, err); contract == nil || contract.Identity.String() != "io.github.holon-sh/postgres@0.9.0" || contract.Schema.Tools[0].Name != "bind" {
 				t.Errorf("%s has the contract %+v", pinned, contract)
 			}
 			var got, want map[string]any
 			testfiles.OK(t, json.Unmarshal(published, &got))
-			testfiles.OK(t, json.Unmarshal([]byte(strings.Replace(postgresServer, "IMAGE", pinned, 1)), &want))
-			if tc.private == "false" {
+			testfiles.OK(t, json.Unmarshal([]byte(strings.Replace(listed, "IMAGE", pinned, 1)), &want))
+			if tc.private == "false" && tc.serverJSON == "" {
 				want["repository"] = map[string]any{"url": "https://github.com/holon-sh/postgres", "source": "github"}
 			}
 			if tc.remote != "" {

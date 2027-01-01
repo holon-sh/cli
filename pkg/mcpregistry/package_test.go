@@ -61,7 +61,7 @@ func TestPublishGivesUpOnAServerThatNeverAnswers(t *testing.T) {
 					}
 					_, _ = io.WriteString(w, `{"value":"job","registry_token":"publisher"}`)
 				})).Client().Transport
-				if err := Publish(t.Context(), "https://registry.example", &Descriptor{}); !errors.Is(err, context.DeadlineExceeded) || !strings.Contains(err.Error(), silent) {
+				if err := Publish(t.Context(), "https://registry.example", []byte("{}"), ""); !errors.Is(err, context.DeadlineExceeded) || !strings.Contains(err.Error(), silent) {
 					t.Fatalf("Publish = %v, want it to give up on %s", err, silent)
 				}
 			})

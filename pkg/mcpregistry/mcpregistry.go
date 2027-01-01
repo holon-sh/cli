@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
+	"encoding/json/jsontext"
 	jsonv2 "encoding/json/v2"
 	"errors"
 	"fmt"
@@ -259,14 +260,36 @@ func Fetch(ctx context.Context, httpClient *http.Client, ref wire.RegistryRef) (
 	return d, nil
 }
 
-// Publish adds d to registry, signed in as the GitHub Actions job that this runs in.
-func Publish(ctx context.Context, registry string, d *Descriptor) error {
+// Document returns the server.json that declares d.
+func (d *Descriptor) Document() ([]byte, error) {
+	declared := document[HolonMetadata]{Schema: Schema, Descriptor: *d}
+	declared.Meta.Publisher.Holon = d.HolonMetadata
+	return jsonv2.Marshal(declared, jsonv2.OmitZeroStructFields(true))
+}
+
+// Publish adds server, a server.json, with image as its OCI package to registry, signed in as the GitHub Actions job that this
+// runs in.
+func Publish(ctx context.Context, registry string, server []byte, image string) error {
 	if err := wire.ValidateRegistry(registry); err != nil {
 		return err
 	}
-	published := document[HolonMetadata]{Schema: Schema, Descriptor: *d}
-	published.Meta.Publisher.Holon = d.HolonMetadata
-	server, err := jsonv2.Marshal(published, jsonv2.OmitZeroStructFields(true))
+	var published struct {
+		Packages []struct {
+			RegistryType string         `json:"registryType"`
+			Identifier   string         `json:"identifier"`
+			Rest         jsontext.Value `json:",embed"`
+		} `json:"packages"`
+		Rest jsontext.Value `json:",embed"`
+	}
+	if err := jsonv2.Unmarshal(server, &published); err != nil {
+		return err
+	}
+	for i := range published.Packages {
+		if p := &published.Packages[i]; p.RegistryType == "oci" {
+			p.Identifier = image
+		}
+	}
+	server, err := jsonv2.Marshal(published)
 	if err != nil {
 		return err
 	}
