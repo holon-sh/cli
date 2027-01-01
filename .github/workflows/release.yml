@@ -50,6 +50,7 @@ jobs:
           pattern: holon-types-*
           path: artifacts
       - name: Stop when the wheels do not fit on PyPI
+        shell: bash
         run: |
           used=$(curl -fsS https://pypi.org/pypi/holon-types/json | jq '[.releases[][].size] | add')
           new=$(cat artifacts/*/holon_types-*.whl | wc -c)
