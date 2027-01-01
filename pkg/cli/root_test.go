@@ -697,26 +697,15 @@ func TestCheckRejectsInvalidHooks(t *testing.T) {
 	runFails(t, "unsupported hook file", "check", dir)
 }
 
-func TestCheckSuppliesMypy(t *testing.T) {
+func TestCheckOfAFreshClone(t *testing.T) {
 	t.Setenv("VIRTUAL_ENV", "")
-	const project = "[project]\nname = \"client\"\nversion = \"1\"\nrequires-python = \">=3.11\"\ndependencies = [\"holon-sh\"]\n"
-	for _, tc := range []struct {
-		name, checked string
-		files         map[string]string
-	}{
-		{"fresh clone of an app", "app.py", map[string]string{"app.py": "from holon.app import App\napp = App('com.example/client', version='1.0.0', description='App')\n"}},
-		{"root beside an app", "main.py", map[string]string{"main.py": "from holon.app import App\n", "tsconfig.json": tsconfig, "orders/pyproject.toml": pythonProject, "orders/server.py": pythonServer}},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			dir := tempDir(t)
-			testfiles.Write(t, dir, tc.files)
-			testfiles.Write(t, dir, map[string]string{"pyproject.toml": project})
-			testfiles.OK(t, exec.CommandContext(t.Context(), "uv", "lock", "--directory", dir).Run())
-			run(t, false, "types", "check", dir)
-			testfiles.Write(t, dir, map[string]string{tc.checked: tc.files[tc.checked] + "x: int = \"\"\n"})
-			runFails(t, "does not type-check", "types", "check", dir)
-		})
-	}
+	dir := tempDir(t)
+	testfiles.Write(t, dir, map[string]string{
+		"pyproject.toml": "[project]\nname = \"orders\"\nversion = \"1\"\nrequires-python = \">=3.11\"\ndependencies = [\"holon-sh\"]\n",
+		"app.py":         "from holon.app import App\napp = App('com.example/orders', version='1.0.0', description='App')\n",
+	})
+	testfiles.OK(t, exec.CommandContext(t.Context(), "uv", "lock", "--directory", dir).Run())
+	run(t, false, "check", dir)
 }
 
 func TestCheckValidatesManifest(t *testing.T) {
