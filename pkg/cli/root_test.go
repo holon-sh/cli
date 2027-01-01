@@ -563,7 +563,7 @@ func TestCheckOfAServerEntry(t *testing.T) {
 		{name: "a server under a name that nothing runs", wantErr: "found orders", files: map[string]string{"pyproject.toml": pythonProject, "server.py": "from mcp.server import MCPServer\norders = MCPServer('orders')\n"}},
 		{name: "a server that says only its name", files: map[string]string{"pyproject.toml": pythonProject, "server.py": "from mcp.server import MCPServer\nserver = MCPServer('weather')\n"}},
 		{name: "an app whose entry only imports it", files: map[string]string{"pyproject.toml": pythonProject, "server.py": "from shop.orders import server\n", "shop/orders.py": pythonServer}},
-		{name: "a web server under another name", wantErr: "declares no runtime", files: map[string]string{"pyproject.toml": pythonProject, "web.py": "raise RuntimeError('started')\n"}},
+		{name: "a web server under another name", wantErr: "no apps found", files: map[string]string{"pyproject.toml": pythonProject, "web.py": "raise RuntimeError('started')\n"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := tempDir(t)
@@ -576,6 +576,20 @@ func TestCheckOfAServerEntry(t *testing.T) {
 				t.Fatalf("check = %v, printed %q", err, printed)
 			}
 		})
+	}
+}
+
+func TestAppsThatShareAGoModAreNotFound(t *testing.T) {
+	root := tempDir(t)
+	const server = "package main\n\nfunc main() {}\n"
+	testfiles.Write(t, root, map[string]string{
+		"go.mod": testfiles.Read(t, "../..", "go.mod"), "go.sum": testfiles.Read(t, "../..", "go.sum"),
+		"orders/server.go": server, "shop/server.go": server,
+	})
+	for _, dir := range []string{root, filepath.Join(root, "shop")} {
+		for _, args := range [][]string{{"check"}, {"types", "check"}, {"types", "generate"}} {
+			runFails(t, dir+": no apps found", append(args, dir)...)
+		}
 	}
 }
 
@@ -758,9 +772,10 @@ build) exec "` + goTool + `" "$@" ;;
 esac
 `,
 		"uv": `#!/bin/sh
-if [ "$1" = "lock" ]; then
-  printf 'version = 1\n' > uv.lock
-fi
+case "$1" in
+add) sed 's/^dependencies = \[\]/dependencies = ["holon-sh"]/' pyproject.toml > pyproject.new && mv pyproject.new pyproject.toml ;;
+lock) printf 'version = 1\n' > uv.lock ;;
+esac
 `,
 		"npm": npmInstall,
 	})
