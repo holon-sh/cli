@@ -4,7 +4,6 @@ package appcheck
 
 import (
 	"bytes"
-	"cmp"
 	"context"
 	_ "embed"
 	"encoding/json"
@@ -39,8 +38,9 @@ const (
 // Spec says how to check an app, or without an Entry, the whole project in the directory.
 type Spec struct {
 	Checker
-	Program       string // that runs the checker: go, node or a Python with mypy
-	Python        string // of the app, if it is not the Program
+	Program       string   // that runs the checker: go, node, or a Python with mypy
+	Args          []string // that have the Program run a Python with mypy, if it is none
+	Python        string   // of the app, which mypy checks it for
 	PythonVersion string
 	Entry         string
 	Cache         string // where mypy keeps what it learned for the next check, if anywhere
@@ -99,7 +99,7 @@ func Run(ctx context.Context, dir string, spec Spec, env []string, stdout, stder
 		return errors.Join(module.checkArguments(stdout), checkEffects(module.functions(), stdout))
 	case Mypy:
 		// The type checker may run on an older Python, which can't parse the app.
-		reader, program = []string{"-P", "-c", python.Functions, cache}, cmp.Or(spec.Python, program)
+		reader, program = []string{"-P", "-c", python.Functions, cache}, spec.Python
 	}
 	var printed bytes.Buffer
 	if err := commandenv.RunStreaming(ctx, dir, program, reader, env, &printed, stderr); err != nil {
@@ -142,7 +142,7 @@ func arguments(dir string, spec Spec, cache string) []string {
 	case GoVet:
 		return []string{"vet", "-trimpath", "./..."}
 	case Mypy:
-		args := []string{"-P", "-m", "mypy", "--python-executable", cmp.Or(spec.Python, spec.Program)}
+		args := append(slices.Clone(spec.Args), "-P", "-m", "mypy", "--python-executable", spec.Python)
 		if spec.PythonVersion != "" {
 			args = append(args, "--python-version", spec.PythonVersion)
 		}

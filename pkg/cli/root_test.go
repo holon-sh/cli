@@ -697,6 +697,17 @@ func TestCheckRejectsInvalidHooks(t *testing.T) {
 	runFails(t, "unsupported hook file", "check", dir)
 }
 
+func TestCheckOfAFreshClone(t *testing.T) {
+	t.Setenv("VIRTUAL_ENV", "")
+	dir := tempDir(t)
+	testfiles.Write(t, dir, map[string]string{
+		"pyproject.toml": "[project]\nname = \"orders\"\nversion = \"1\"\nrequires-python = \">=3.11\"\ndependencies = [\"holon-sh\"]\n",
+		"app.py":         "from holon.app import App\napp = App('com.example/orders', version='1.0.0', description='App')\n",
+	})
+	testfiles.OK(t, exec.CommandContext(t.Context(), "uv", "lock", "--directory", dir).Run())
+	run(t, false, "check", dir)
+}
+
 func TestCheckValidatesManifest(t *testing.T) {
 	validDigest := "ghcr.io/example/orders@sha256:" + strings.Repeat("a", 64)
 	for _, tc := range []struct {
@@ -755,6 +766,8 @@ func TestCheckValidatesManifest(t *testing.T) {
 func TestInitBesideEachManifest(t *testing.T) {
 	goTool, err := exec.LookPath("go")
 	testfiles.OK(t, err)
+	uvTool, err := exec.LookPath("uv")
+	testfiles.OK(t, err)
 	repository, err := filepath.Abs("../..")
 	testfiles.OK(t, err)
 	programs(t, map[string]string{
@@ -765,9 +778,11 @@ build) exec "` + goTool + `" "$@" ;;
 esac
 `,
 		"uv": `#!/bin/sh
-if [ "$1" = "lock" ]; then
-  printf 'version = 1\n' > uv.lock
-fi
+case "$1" in
+lock) printf 'version = 1\n' > uv.lock ;;
+sync) ln -s "` + repository + `/tooling/python/.venv" .venv ;;
+run) exec "` + uvTool + `" "$@" ;;
+esac
 `,
 		"npm": npmInstall,
 	})
