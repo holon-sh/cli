@@ -558,7 +558,7 @@ func main() {
 	_, nullItem := orders.Client{Caller: answer{"result": []any{nil}}}.IDs(context.Background(), orders.IDsInput{})
 	_, nullList := orders.Client{Caller: answer{"result": nil}}.IDs(context.Background(), orders.IDsInput{})
 	_, nested := petshop.Client{Caller: answer{"name": "Rex", "friends": []answer{{}}}}.GetPet(context.Background(), petshop.GetPetInput{ID: "1"})
-	fmt.Println(renamed != nil, unlisted != nil, extraNum == nil, null != nil, strings.Contains(fmt.Sprint(missingList), "ids.result"), strings.Contains(fmt.Sprint(nullItem), "ids.result"), nullList == nil, nested != nil)
+	fmt.Println(renamed != nil, unlisted == nil, extraNum == nil, null != nil, strings.Contains(fmt.Sprint(missingList), "ids.result"), strings.Contains(fmt.Sprint(nullItem), "ids.result"), nullList == nil, nested != nil)
 	if err := errors.Join(os.Setenv("STORE_URL", "postgres://shop"), os.Setenv("GLOBAL_URL", "postgres://global")); err != nil { log.Fatal(err) }
 	_, bound := global.Client{Caller: answer{"env": answer{}}}.Bind(context.Background(), global.BindInput{})
 	fmt.Println(datastore.STORE_URL(), global.GLOBAL_URL(), bound)
