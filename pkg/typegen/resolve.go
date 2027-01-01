@@ -576,19 +576,15 @@ func clientOverlay(ctx context.Context, c Consumer, o Options, dir string) (stri
 }
 
 // ownPackages follows the imports of the program in dir to the packages of module, a go.mod file: the generated clients by
-// name, and the files of each other one, for any platform since Holon builds the program on another than this machine's. What it
+// name, and the source of each other one, for any platform since Holon builds the program on another than this machine's. What it
 // can't read, the build of the program reports.
-func ownPackages(module, dir string) (clients []string, sources [][]string) {
+func ownPackages(module, dir string) (clients []string, sources []*build.Package) {
 	data, _ := os.ReadFile(module)
 	own, dirs, anywhere := modfile.ModulePath(data)+"/", []string{dir}, build.Default
 	anywhere.UseAllFiles = true
 	for i := 0; i < len(dirs); i++ {
 		read, _ := anywhere.ImportDir(dirs[i], 0)
-		var files []string
-		for _, name := range read.GoFiles {
-			files = append(files, filepath.Join(dirs[i], name))
-		}
-		sources = append(sources, files)
+		sources = append(sources, read)
 		for _, imported := range read.Imports {
 			name, inside := strings.CutPrefix(imported, own)
 			found, next := &dirs, filepath.Join(filepath.Dir(module), filepath.FromSlash(name))
@@ -605,15 +601,15 @@ func ownPackages(module, dir string) (clients []string, sources [][]string) {
 
 // writtenConfig returns the Requires and Bindings of the AppConfig in the packages of a Go app, where a value that is
 // neither a literal nor a constant of its package is its own source text, which names no app and no server.
-func writtenConfig(packages [][]string) *mcpregistry.Descriptor {
+func writtenConfig(packages []*build.Package) *mcpregistry.Descriptor {
 	var written struct {
 		Requires map[string]mcpregistry.Requirement
 		Bindings []string
 	}
-	for _, names := range packages {
+	for _, source := range packages {
 		positions, files := token.NewFileSet(), []*ast.File{}
-		for _, name := range names {
-			file, _ := parser.ParseFile(positions, name, nil, parser.SkipObjectResolution)
+		for _, name := range source.GoFiles {
+			file, _ := parser.ParseFile(positions, filepath.Join(source.Dir, name), nil, parser.SkipObjectResolution)
 			files = append(files, file)
 		}
 		constants := types.Info{Types: map[ast.Expr]types.TypeAndValue{}}

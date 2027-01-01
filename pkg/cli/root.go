@@ -141,39 +141,32 @@ func selectConsumers(cmd *cobra.Command, manifestFile string, servers []string, 
 		}
 	}
 	group, reading := errgroup.WithContext(cmd.Context())
-	read := make([]*typegen.Consumer, len(apps))
+	read, declared, seen := make([]*typegen.Consumer, len(apps)), make([]protocol.App, len(apps)), make(map[string]bool, len(apps))
 	for i, app := range apps {
-		if app.Path != "" {
-			group.Go(func() (err error) {
-				if read[i], err = appConsumer(reading, app.Name, paths[app.Name].Dir, paths, true, options); err != nil {
-					err = fmt.Errorf("%s: %w", app.Name, err)
+		declared[i], seen[app.Name] = protocol.App{Name: app.Name, Mount: app.Mount}, true
+		group.Go(func() (err error) {
+			var d *mcpregistry.Descriptor
+			if app.Path != "" {
+				if read[i], err = appConsumer(reading, app.Name, paths[app.Name].Dir, paths, true, options); err == nil {
+					d = read[i].Descriptor
 				}
-				return err
-			})
-		}
+			} else if app.Descriptor != "" {
+				d, err = mcpregistry.ReadDescriptor(app.Descriptor)
+			}
+			if err == nil && d != nil {
+				d.Declare(&declared[i].BuildRuntime)
+				_, err = d.ResolvePackage(&declared[i].BuildRuntime, false)
+			}
+			if err != nil {
+				err = fmt.Errorf("%s: %w", app.Name, err)
+			}
+			return err
+		})
 	}
 	if err := group.Wait(); err != nil {
 		return nil, "", err
 	}
-	declared, seen := make([]protocol.App, 0, len(apps)), make(map[string]bool, len(apps))
-	for i, app := range apps {
-		c := read[i]
-		var d *mcpregistry.Descriptor
-		var err error
-		if c != nil {
-			d = c.Descriptor
-		} else if app.Descriptor != "" {
-			d, err = mcpregistry.ReadDescriptor(app.Descriptor)
-		}
-		a := protocol.App{Name: app.Name, Mount: app.Mount}
-		if err == nil && d != nil {
-			d.Declare(&a.BuildRuntime)
-			_, err = d.ResolvePackage(&a.BuildRuntime, false)
-		}
-		if err != nil {
-			return nil, "", fmt.Errorf("%s: %w", app.Name, err)
-		}
-		declared, seen[app.Name] = append(declared, a), true
+	for _, c := range read {
 		if c != nil {
 			consumers = append(consumers, *c)
 		}

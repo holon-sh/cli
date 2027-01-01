@@ -165,12 +165,7 @@ func (m *Client) build(ctx context.Context, spec runtimecontract.BuildSpec) (res
 		return res, fmt.Errorf("%s\n%s", failure.Message, strings.TrimSpace(failure.Output))
 	}
 	if err == nil && (res.ExitCode != 0 || res.Error != "") {
-		out := strings.TrimSpace(res.Output)
-		detail := cmp.Or(res.Error, out, fmt.Sprintf("exit status %d", res.ExitCode))
-		if res.Error != "" && out != "" {
-			detail = res.Error + "\n" + out
-		}
-		err = errors.New(detail)
+		err = errors.New(cmp.Or(strings.TrimSpace(res.Error+"\n"+res.Output), fmt.Sprintf("exit status %d", res.ExitCode)))
 	}
 	return res, err
 }
