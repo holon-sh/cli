@@ -27,6 +27,7 @@ jobs:
       new: ${{ steps.version.outputs.new }}
     steps:
       - id: version
+        shell: bash
         run: |
           echo "version=0.0.1-dev.$GITHUB_RUN_NUMBER" >> "$GITHUB_OUTPUT"
           new=true
