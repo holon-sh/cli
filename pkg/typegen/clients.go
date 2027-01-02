@@ -41,8 +41,8 @@ var (
 		language           flong.Target
 		fileModule         string
 	}{
-		TargetTS: {"generated/holon-sh", "//", flong.TargetTypeScript, "holon-sh"},
-		TargetUI: {"generated/holon-ui", "//", flong.TargetTypeScript, "holon-ui/files"},
+		TargetTS: {"generated/holon-sh", "//", flong.TargetTypeScript, ""},
+		TargetUI: {"generated/holon-ui", "//", flong.TargetTypeScript, "/files"},
 		TargetPy: {"holon/apps", "#", flong.TargetPython, "holon.app"},
 		TargetGo: {appcheck.GoClients, "//", flong.TargetGo, GoRuntimeModule + "/files"},
 	}
@@ -63,10 +63,17 @@ func findUp(dir string, rels ...string) string {
 }
 
 func installedRuntime(root, pkg string) error {
-	if findUp(root, filepath.Join("node_modules", pkg, "package.json")) == "" {
+	file := findUp(root, filepath.Join("node_modules", pkg, "package.json"))
+	if file == "" || pkg == pageSDK && !exportsRuntime(file) {
 		return fmt.Errorf("%s is not installed for %s; install it before generating types", pkg, root)
 	}
 	return nil
+}
+
+func exportsRuntime(file string) bool {
+	var manifest struct{ Exports map[string]json.RawMessage }
+	data, err := os.ReadFile(file)
+	return err == nil && json.Unmarshal(data, &manifest) == nil && manifest.Exports["./runtime"] != nil
 }
 
 func slotDirectory(dir, target string) string {
@@ -170,9 +177,9 @@ func writeSlot(dir, target string, files map[string][]byte) error {
 }
 
 type slotFiles struct {
-	target string
-	files  map[string][]byte
-	lists  map[string]string
+	target, pkg string
+	files       map[string][]byte
+	lists       map[string]string
 }
 
 func cutBetween(s, start, end string) string {
@@ -220,7 +227,7 @@ func (s slotFiles) add(directory, name, list string, tools []Tool) error {
 			tools[i].Output = relaxSchema(tools[i].Output)
 		}
 	}
-	request := flong.GenerateRequest{Target: slot.language, Name: name, Tools: listed(tools), Structured: true, FileModule: slot.fileModule}
+	request := flong.GenerateRequest{Target: slot.language, Name: name, Tools: listed(tools), Structured: true, FileModule: s.pkg + slot.fileModule}
 	if s.target == TargetPy {
 		request.Reserved = []string{"tools", "tasks", "resources", "events"}
 	}
@@ -348,7 +355,7 @@ func (c *preparedConsumer) clients(target string, metadata *Metadata, documents 
 	}
 	switch target {
 	case TargetGo:
-		slot := slotFiles{TargetGo, map[string][]byte{}, map[string]string{}}
+		slot := slotFiles{TargetGo, "", map[string][]byte{}, map[string]string{}}
 		for _, alias := range slices.Sorted(maps.Keys(apps)) {
 			pkg := strings.ReplaceAll(alias, "-", "")
 			if err := slot.goClient(pkg, alias, apps[alias]); err != nil {
@@ -369,7 +376,11 @@ func (c *preparedConsumer) clients(target string, metadata *Metadata, documents 
 	case TargetPy:
 		return pythonSlot(metadata.Identity, own, c.ServerUnread, apps, c.bindings)
 	}
-	files, err := typeScriptSlot(target, metadata.Identity, c.Name, own, apps, c.bindings)
+	pkg, err := nodePackage(c.Dir, target)
+	if err != nil {
+		return nil, err
+	}
+	files, err := typeScriptSlot(target, pkg, metadata.Identity, c.Name, own, apps, c.bindings)
 	if err == nil && target == TargetUI && c.server != nil && c.server.server != nil {
 		var app mcp.Implementation
 		_ = json.Unmarshal([]byte(encoded(c.server.server)), &app)
@@ -481,7 +492,7 @@ func (s slotFiles) pythonBindings(bindings map[string][]string) {
 }
 
 func pythonSlot(identity Identity, own string, unread bool, contracts map[string]*Contract, bindings map[string][]string) (map[string][]byte, error) {
-	slot := slotFiles{TargetPy, map[string][]byte{}, map[string]string{}}
+	slot := slotFiles{TargetPy, "", map[string][]byte{}, map[string]string{}}
 	index := struct {
 		Identity        Identity
 		Apps            []pythonEntry
@@ -591,8 +602,8 @@ export declare const connect: Connect<Contracts.{{interface .Own}}>;
 `, encoded)
 )
 
-func typeScriptSlot(target string, identity Identity, app, own string, contracts map[string]*Contract, bindings map[string][]string) (map[string][]byte, error) {
-	slot := slotFiles{target, map[string][]byte{}, map[string]string{}}
+func typeScriptSlot(target, pkg string, identity Identity, app, own string, contracts map[string]*Contract, bindings map[string][]string) (map[string][]byte, error) {
+	slot := slotFiles{target, pkg, map[string][]byte{}, map[string]string{}}
 	var apps []typeScriptEntry
 	for i, alias := range slices.Sorted(maps.Keys(contracts)) {
 		contract := contracts[alias]
@@ -638,12 +649,12 @@ func typeScriptSlot(target string, identity Identity, app, own string, contracts
 		Identity               Identity
 		Apps                   []typeScriptEntry
 		Bindings               map[string][]string
-	}{target == TargetUI, NodePackages[target] + "/runtime", own, protocol.AppPath(app), identity, apps, bindings}
+	}{target == TargetUI, pkg + "/runtime", own, protocol.AppPath(app), identity, apps, bindings}
 	slot.write(typeScriptModule, typeScriptIndex, index)
 	slot.write(typeScriptDeclarations, typeScriptTypes, index)
 	return slot.files, nil
 }
 
 func PageClients(identity Identity, app, own string, contracts map[string]*Contract) (map[string][]byte, error) {
-	return typeScriptSlot(TargetUI, identity, app, own, contracts, nil)
+	return typeScriptSlot(TargetUI, NodePackages[TargetUI], identity, app, own, contracts, nil)
 }

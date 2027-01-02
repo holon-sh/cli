@@ -375,7 +375,7 @@ func (s *preparedSource) unread() map[string]string {
 	}
 	files := map[string][]byte{pythonModule: []byte(pythonEmpty)}
 	if s.target() == TargetTS {
-		files, _ = typeScriptSlot(TargetTS, Identity{"holon-contract", unversioned}, "", "", nil, bindings)
+		files, _ = typeScriptSlot(TargetTS, NodePackages[TargetTS], Identity{"holon-contract", unversioned}, "", "", nil, bindings)
 	} else {
 		slotFiles{target: TargetPy, files: files}.pythonBindings(bindings)
 	}
@@ -1650,10 +1650,13 @@ func InstallRuntimes(ctx context.Context, c Consumer, options Options) error {
 	installing.Lock()
 	defer installing.Unlock()
 	for _, target := range c.Targets {
-		pkg, node := NodePackages[target]
-		if node && installedRuntime(c.Dir, pkg) != nil || target == TargetPy && pythonEnvironment(c.Dir) == "" {
+		pkg, err := nodePackage(c.Dir, target)
+		if err != nil {
+			return err
+		}
+		if pkg != "" && installedRuntime(c.Dir, pkg) != nil || target == TargetPy && pythonEnvironment(c.Dir) == "" {
 			err := Install(ctx, c.Dir, options)
-			if err == nil && node {
+			if err == nil && pkg != "" {
 				err = installedRuntime(c.Dir, pkg)
 			}
 			if err != nil {
