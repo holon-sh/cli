@@ -13,6 +13,7 @@
     "test": "node build.mjs && node --test tests/*.test.mjs"
   },
   "devDependencies": {
+    "@holon-sh/ui": "0.0.1-dev.90",
     "@modelcontextprotocol/client": "2.6.0",
     "@modelcontextprotocol/server": "2.6.0",
     "@types/node": "22.20.8",
