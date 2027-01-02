@@ -468,7 +468,7 @@ func newAppCommand(config *commandConfig) *cobra.Command {
 									url = s.Endpoints[i].URL
 								}
 								_, _ = fmt.Fprintf(table, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", s.Name, env(s.Name == protocol.ProductionName || app.Inherited), expires, app.Name, url,
-									appSource(app), accessSummary(app.Access), egressSummary(app), deniedEgress(s.SessionResponse, app.Name))
+									appSource(liveApp(s.SessionResponse, app)), accessSummary(app.Access), egressSummary(app), deniedEgress(s.SessionResponse, app.Name))
 							}
 						}
 					})
@@ -487,7 +487,7 @@ func newAppCommand(config *commandConfig) *cobra.Command {
 						protocol.App
 						EgressRestricted string   `json:"egressRestricted,omitempty"`
 						Notices          []string `json:"notices,omitempty"`
-					}{target.app, deniedEgress(target.session, args[0]), target.notices})
+					}{liveApp(target.session, target.app), deniedEgress(target.session, args[0]), target.notices})
 					var doc any
 					_ = json.Unmarshal(raw, &doc)
 					data, err := yaml.Marshal(doc)
@@ -779,6 +779,15 @@ func withSessionApp(cmd *cobra.Command, config *commandConfig, scope configurati
 		}
 		return fn(manager, sessionTarget{s.SessionResponse, s.Apps[i], s.Compute.lines(name)})
 	})
+}
+
+// liveApp is app with the image that runs in session, which after a deploy that failed is an earlier one.
+func liveApp(session protocol.SessionResponse, app protocol.App) protocol.App {
+	i := slices.IndexFunc(session.Releases, func(r protocol.InstalledRelease) bool { return r.Name == app.Name && r.Installed != nil })
+	if i >= 0 {
+		app.Image = cmp.Or(session.Releases[i].Installed.Image, app.Image)
+	}
+	return app
 }
 
 func appSource(app protocol.App) string {

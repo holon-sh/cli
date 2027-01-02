@@ -352,6 +352,10 @@ func TestAppCommands(t *testing.T) {
 			Name: protocol.ProductionName, Revision: "1", Apps: []protocol.App{weather, demo, hosted},
 			Listings: []protocol.Listing{{App: "weather", Name: "com.example/weather", Version: "1.2.0", Registries: []string{official, acme}}},
 		}
+		live := weather
+		live.Image = "registry.example/weather@sha256:" + strings.Repeat("e", 64)
+		live.Release = &protocol.Release{Name: "com.example/weather", Version: "1.2.0"}
+		production.Releases = []protocol.InstalledRelease{{Name: "weather", Installed: &live}, {Name: "demo"}, {Name: "hosted", Installed: &protocol.App{Name: "hosted", Remote: &protocol.Remote{URL: "https://hosted.example/mcp"}}}}
 		h := newRunHarness(t)
 		var updates []string
 		var hookFailure string
@@ -514,7 +518,8 @@ func TestAppCommands(t *testing.T) {
 			{args: []string{"logs"}, wantErr: true, errContains: []string{"s-one", "s-two"}},
 			{args: []string{"logs", "--limit", "0"}, wantErr: true, errContains: []string{"--limit must be at least 1"}},
 			{args: []string{"app", "list", "--session", "s-two"}, output: []string{"s-two dev - draft - source public", "s-two prod - hf - remote huggingface.co public huggingface.co:443"}},
-			{args: []string{"app", "list", "--env", "prod"}, output: []string{"production prod - weather - image registry.example/weather@"}},
+			{args: []string{"app", "list", "--env", "prod"}, output: []string{"production prod - weather - image registry.example/weather@sha256:eeeeeeeeeeee "}},
+			{args: []string{"app", "get", "weather", "--env", "prod"}, output: []string{"image: " + live.Image + "\n"}},
 			{args: []string{"memory", "set", "chat", "1GiB"}, updates: []string{`set_app_memory {"app":"chat","memory":"1Gi"}`}, output: []string{"chat has 1GiB memory in every development session"}},
 			{args: []string{"memory", "delete", "chat", "--env", "dev"}, updates: []string{`set_app_memory {"app":"chat","memory":""}`}, output: []string{"chat has default memory"}},
 			{args: []string{"memory", "set", "chat", "B"}, wantErr: true, errContains: []string{"the memory is empty"}},
