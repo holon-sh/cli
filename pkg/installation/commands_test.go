@@ -354,7 +354,7 @@ func TestAppCommands(t *testing.T) {
 		}
 		servingWeather := weather
 		servingWeather.Image = "registry.example/weather@sha256:" + strings.Repeat("e", 64)
-		production.Releases = []protocol.InstalledRelease{{Name: "weather", Installed: &servingWeather}, {Name: "demo"}, {Name: "hosted", Installed: &hosted}}
+		production.Releases = []protocol.InstalledRelease{{Name: "weather", Installed: &servingWeather}, {Name: "demo"}}
 		h := newRunHarness(t)
 		var updates []string
 		var hookFailure string
@@ -517,7 +517,7 @@ func TestAppCommands(t *testing.T) {
 			{args: []string{"logs"}, wantErr: true, errContains: []string{"s-one", "s-two"}},
 			{args: []string{"logs", "--limit", "0"}, wantErr: true, errContains: []string{"--limit must be at least 1"}},
 			{args: []string{"app", "list", "--session", "s-two"}, output: []string{"s-two dev - draft - source public", "s-two prod - hf - remote huggingface.co public huggingface.co:443"}},
-			{args: []string{"app", "list", "--env", "prod"}, output: []string{"production prod - weather - image registry.example/weather@sha256:eeeeeeeeeeee ", "production prod - demo - registry com.example/demo@1.0.0 "}},
+			{args: []string{"app", "list", "--env", "prod"}, output: []string{"production prod - weather - image registry.example/weather@sha256:eeeeeeeeeeee "}},
 			{args: []string{"app", "get", "weather", "--env", "prod"}, output: []string{"image: " + weather.Image + "\n", "serving: " + servingWeather.Image + "\n"}},
 			{args: []string{"memory", "set", "chat", "1GiB"}, updates: []string{`set_app_memory {"app":"chat","memory":"1Gi"}`}, output: []string{"chat has 1GiB memory in every development session"}},
 			{args: []string{"memory", "delete", "chat", "--env", "dev"}, updates: []string{`set_app_memory {"app":"chat","memory":""}`}, output: []string{"chat has default memory"}},

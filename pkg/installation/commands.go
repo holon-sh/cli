@@ -789,7 +789,7 @@ func withSessionApp(cmd *cobra.Command, config *commandConfig, scope configurati
 // servingApp is app as session serves it, such as before a deploy that failed, or app itself if session reports no other.
 func servingApp(session protocol.SessionResponse, app protocol.App) protocol.App {
 	i := slices.IndexFunc(session.Releases, func(r protocol.InstalledRelease) bool { return r.Name == app.Name && r.Installed != nil })
-	if i < 0 || app.Inherited {
+	if i < 0 {
 		return app
 	}
 	return *session.Releases[i].Installed
