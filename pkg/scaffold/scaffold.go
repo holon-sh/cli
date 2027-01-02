@@ -25,7 +25,10 @@ type Project struct {
 	Dir, Language, Name string
 }
 
-const build = "vite build"
+const (
+	build   = "vite build"
+	pageSDK = "@holon-sh/ui"
+)
 
 var (
 	Languages = []string{typegen.TargetGo, typegen.TargetPy, typegen.TargetTS}
@@ -115,11 +118,16 @@ func (p Project) Check() error {
 }
 
 func (p Project) Write() (created, changed, notes []string, err error) {
+	ui, err := p.pagePackage()
+	if err != nil {
+		return nil, nil, nil, err
+	}
 	existing := typegen.IsFile(filepath.Join(p.Dir, typegen.Manifests[p.Language]))
 	files := p.templates()
 	fill := strings.NewReplacer(
 		"{{.App}}", AppName(p.Dir),
 		"{{.Name}}", p.Name,
+		"{{.UI}}", ui,
 	)
 	for _, name := range slices.Sorted(maps.Keys(files)) {
 		var source []byte
@@ -145,7 +153,7 @@ func (p Project) Write() (created, changed, notes []string, err error) {
 				data = current
 			}
 			var note string
-			if data, note, err = p.addPackages(data); err != nil {
+			if data, note, err = p.addPackages(data, ui); err != nil {
 				return created, changed, notes, fmt.Errorf("%s: %w", target, err)
 			}
 			if note != "" {
@@ -189,12 +197,27 @@ func (p Project) templates() map[string][]string {
 	return files
 }
 
-func (p Project) addPackages(data []byte) ([]byte, string, error) {
+func (p Project) pagePackage() (string, error) {
+	former := typegen.NodePackages[typegen.TargetUI]
+	pkg, err := typegen.ReadPackageJSON(p.Dir)
+	if err != nil || pkg.Declares(former) {
+		return former, err
+	}
+	if pkg.Declares(pageSDK) {
+		targets, err := typegen.DeclaredTargets(p.Dir)
+		if err != nil || !slices.Contains(targets, typegen.TargetUI) {
+			return former, err
+		}
+	}
+	return pageSDK, nil
+}
+
+func (p Project) addPackages(data []byte, ui string) ([]byte, string, error) {
 	var pkg typegen.PackageJSON
 	if err := json.Unmarshal(data, &pkg); err != nil {
 		return nil, "", err
 	}
-	dependencies := map[string]string{"@modelcontextprotocol/ext-apps": "^2.2.0", typegen.NodePackages[typegen.TargetUI]: "latest"}
+	dependencies := map[string]string{"@modelcontextprotocol/ext-apps": "^2.2.0", ui: "latest"}
 	dev := map[string]string{"@types/node": "^26.6.12", "typescript": "^7.1.2", "vite": "^8.4.6"}
 	if p.Language == typegen.TargetTS {
 		dependencies["@modelcontextprotocol/server"], dependencies[typegen.NodePackages[typegen.TargetTS]] = "^2.6.0", "latest"
