@@ -483,13 +483,11 @@ func newAppCommand(config *commandConfig) *cobra.Command {
 			Example: scopedExample("Print an app's declaration from its development session", "holon app get chat")},
 			func(cmd *cobra.Command, args []string, scope configurationScope) error {
 				return withSessionApp(cmd, config, scope, args[0], func(_ *Client, target sessionTarget) error {
-					live := liveApp(target.session, target.app)
-					target.app.Image, target.app.Release = live.Image, live.Release
 					raw, _ := json.Marshal(struct {
 						protocol.App
 						EgressRestricted string   `json:"egressRestricted,omitempty"`
 						Notices          []string `json:"notices,omitempty"`
-					}{target.app, deniedEgress(target.session, args[0]), target.notices})
+					}{liveApp(target.session, target.app), deniedEgress(target.session, args[0]), target.notices})
 					var doc any
 					_ = json.Unmarshal(raw, &doc)
 					data, err := yaml.Marshal(doc)
@@ -783,13 +781,13 @@ func withSessionApp(cmd *cobra.Command, config *commandConfig, scope configurati
 	})
 }
 
-// liveApp is app as it runs in session, which after a deploy that failed is an earlier version.
+// liveApp is app with the image that runs in session, which after a deploy that failed is an earlier one.
 func liveApp(session protocol.SessionResponse, app protocol.App) protocol.App {
 	i := slices.IndexFunc(session.Releases, func(r protocol.InstalledRelease) bool { return r.Name == app.Name && r.Installed != nil })
-	if i < 0 {
-		return app
+	if i >= 0 {
+		app.Image = cmp.Or(session.Releases[i].Installed.Image, app.Image)
 	}
-	return *session.Releases[i].Installed
+	return app
 }
 
 func appSource(app protocol.App) string {

@@ -354,7 +354,8 @@ func TestAppCommands(t *testing.T) {
 		}
 		live := weather
 		live.Image = "registry.example/weather@sha256:" + strings.Repeat("e", 64)
-		production.Releases = []protocol.InstalledRelease{{Name: "weather", Installed: &live}, {Name: "demo"}}
+		live.Release = &protocol.Release{Name: "com.example/weather", Version: "1.2.0"}
+		production.Releases = []protocol.InstalledRelease{{Name: "weather", Installed: &live}, {Name: "demo"}, {Name: "hosted", Installed: &protocol.App{Name: "hosted", Remote: &protocol.Remote{URL: "https://hosted.example/mcp"}}}}
 		h := newRunHarness(t)
 		var updates []string
 		var hookFailure string
