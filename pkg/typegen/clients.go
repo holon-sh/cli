@@ -656,5 +656,5 @@ func typeScriptSlot(target, pkg string, identity Identity, app, own string, cont
 }
 
 func PageClients(identity Identity, app, own string, contracts map[string]*Contract) (map[string][]byte, error) {
-	return typeScriptSlot(TargetUI, NodePackages[TargetUI], identity, app, own, contracts, nil)
+	return typeScriptSlot(TargetUI, pageSDK, identity, app, own, contracts, nil)
 }
