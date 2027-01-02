@@ -524,7 +524,7 @@ func TestAppCommands(t *testing.T) {
 			{args: []string{"memory", "delete", "chat", "--env", "dev"}, updates: []string{`set_app_memory {"app":"chat","memory":""}`}, output: []string{"chat has default memory"}},
 			{args: []string{"memory", "set", "chat", "B"}, wantErr: true, errContains: []string{"the memory is empty"}},
 			{args: []string{"memory", "set", "Chat!", "1GiB"}, wantErr: true, errContains: []string{`invalid app name "Chat!"`}},
-			{args: []string{"memory", "set", "chat", "3GiB", "--env", "prod"}, wantErr: true, errContains: []string{"--set apps.memory.chat=2Gi"}},
+			{args: []string{"memory", "set", "chat", "3GiB", "--env", "prod"}, wantErr: true, errContains: []string{"cannot change production's memory"}},
 		} {
 			updates, hookFailure = nil, tc.hookFailure
 			var out bytes.Buffer

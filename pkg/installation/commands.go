@@ -505,14 +505,14 @@ func newAppCommand(config *commandConfig) *cobra.Command {
 func newMemoryCommand(config *commandConfig) *cobra.Command {
 	action := func(cmd *cobra.Command) *cobra.Command {
 		cmd.Long = cmd.Short + ". It applies to every development session, including ones that start later. " +
-			"Production takes its memory from the installation's Helm values."
+			"It does not change production's memory."
 		return withEnvironment(cmd, func(cmd *cobra.Command, args []string, scope configurationScope) error {
 			app, memory := args[0], cmd.Flags().Arg(1)
 			if !protocol.ValidAppName(app) {
 				return fmt.Errorf("invalid app name %q", app)
 			}
 			if scope == protocol.ProductionName {
-				return fmt.Errorf("production takes its memory from the installation's Helm values, such as --set apps.memory.%s=2Gi", app)
+				return errors.New("holon memory cannot change production's memory; the organization's plan sets it")
 			}
 			input := map[string]string{"app": app, "memory": strings.TrimSuffix(memory, "B")}
 			if len(args) > 1 && input["memory"] == "" {
