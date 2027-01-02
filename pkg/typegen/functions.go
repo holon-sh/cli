@@ -471,7 +471,7 @@ func withoutMethod(tools []string) ([]string, error) {
 	if len(tools) == 0 {
 		return nil, nil
 	}
-	goClient, python := slotFiles{TargetGo, map[string][]byte{}, map[string]string{}}, slotFiles{TargetPy, map[string][]byte{}, map[string]string{}}
+	goClient, python := slotFiles{TargetGo, "", map[string][]byte{}, map[string]string{}}, slotFiles{TargetPy, "", map[string][]byte{}, map[string]string{}}
 	declared := make([]Tool, len(tools))
 	for i, name := range tools {
 		declared[i] = Tool{Name: name, Input: json.RawMessage(`{"type":"object"}`)}

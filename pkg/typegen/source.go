@@ -40,6 +40,7 @@ import (
 
 const (
 	dockerignoreFile = ".dockerignore"
+	pageSDK          = "@holon-sh/ui"
 	GoRuntimeModule  = "github.com/holon-sh/sdk-go"
 	PythonRuntime    = "holon-sh"
 	TargetTS         = "ts"
@@ -114,8 +115,27 @@ type PackageJSON struct {
 
 func (p PackageJSON) Launches() bool { return p.Main != "" || p.Scripts["start"] != "" }
 
-func (p PackageJSON) Declares(pkg string) bool {
-	return cmp.Or(p.Dependencies[pkg], p.DevDependencies[pkg], p.PeerDependencies[pkg], p.OptionalDependencies[pkg]) != ""
+func (p PackageJSON) Declares(pkg string) bool { return p.version(pkg) != "" }
+
+func (p PackageJSON) version(pkg string) string {
+	return cmp.Or(p.Dependencies[pkg], p.DevDependencies[pkg], p.PeerDependencies[pkg], p.OptionalDependencies[pkg])
+}
+
+func (p PackageJSON) runtime(dir, target string) string {
+	if p.Declares(NodePackages[target]) {
+		return NodePackages[target]
+	}
+	version := strings.TrimLeft(p.version(pageSDK), "^~<>=v ")
+	unclear := strings.HasPrefix(version, "0.1") || strings.ContainsAny(version, ":/")
+	if target != TargetUI || version == "" || unclear && installedRuntime(dir, pageSDK) != nil {
+		return ""
+	}
+	return pageSDK
+}
+
+func nodePackage(dir, target string) (string, error) {
+	manifest, err := ReadPackageJSON(dir)
+	return cmp.Or(manifest.runtime(dir, target), NodePackages[target]), err
 }
 
 func IsFile(path string) bool {
@@ -375,15 +395,16 @@ func MapClients(consumers []Consumer, options Options) error {
 	}
 	for _, c := range consumers {
 		for _, target := range c.Targets {
-			pkg, ok := NodePackages[target]
-			if !ok {
+			if _, ok := NodePackages[target]; !ok {
 				continue
 			}
+			directory := slots[target].directory
+			name := "#" + path.Base(directory)
 			file := filepath.Join(c.Dir, "package.json")
 			data, err := readOptional(file)
 			if err == nil && data != nil {
-				if data, err = AddPackageMember(data, "imports", "#"+pkg, "./"+slots[target].directory+"/"+typeScriptModule); err == nil && data != nil {
-					fmt.Fprintf(o.Stderr, "%s: mapped #%s in package.json\n", filepath.Base(c.Dir), pkg)
+				if data, err = AddPackageMember(data, "imports", name, "./"+directory+"/"+typeScriptModule); err == nil && data != nil {
+					fmt.Fprintf(o.Stderr, "%s: mapped %s in package.json\n", filepath.Base(c.Dir), name)
 					err = os.WriteFile(file, data, 0o644)
 				}
 			}
@@ -569,7 +590,7 @@ func DeclaredTargets(dir string) ([]string, error) {
 		return nil, err
 	}
 	for _, target := range []string{TargetTS, TargetUI} {
-		if manifest.Declares(NodePackages[target]) {
+		if manifest.runtime(dir, target) != "" {
 			targets = append(targets, target)
 		}
 	}
