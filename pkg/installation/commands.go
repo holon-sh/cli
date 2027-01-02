@@ -468,7 +468,7 @@ func newAppCommand(config *commandConfig) *cobra.Command {
 									url = s.Endpoints[i].URL
 								}
 								_, _ = fmt.Fprintf(table, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", s.Name, env(s.Name == protocol.ProductionName || app.Inherited), expires, app.Name, url,
-									appSource(app), accessSummary(app.Access), egressSummary(app), deniedEgress(s.SessionResponse, app.Name))
+									appSource(servingApp(s.SessionResponse, app)), accessSummary(app.Access), egressSummary(app), deniedEgress(s.SessionResponse, app.Name))
 							}
 						}
 					})
@@ -479,15 +479,20 @@ func newAppCommand(config *commandConfig) *cobra.Command {
 				})
 			}),
 		withScope(&cobra.Command{Use: "get APP", Short: "Print an app's declaration as YAML", Args: cobra.ExactArgs(1),
-			Long:    "Print an app's declaration. " + singleDevelopmentSession,
+			Long:    "Print an app's declaration, and as serving the image that serves if it is another one, such as after a deploy that failed. " + singleDevelopmentSession,
 			Example: scopedExample("Print an app's declaration from its development session", "holon app get chat")},
 			func(cmd *cobra.Command, args []string, scope configurationScope) error {
 				return withSessionApp(cmd, config, scope, args[0], func(_ *Client, target sessionTarget) error {
+					serving := servingApp(target.session, target.app).Image
+					if serving == target.app.Image {
+						serving = ""
+					}
 					raw, _ := json.Marshal(struct {
 						protocol.App
+						Serving          string   `json:"serving,omitempty"`
 						EgressRestricted string   `json:"egressRestricted,omitempty"`
 						Notices          []string `json:"notices,omitempty"`
-					}{target.app, deniedEgress(target.session, args[0]), target.notices})
+					}{target.app, serving, deniedEgress(target.session, args[0]), target.notices})
 					var doc any
 					_ = json.Unmarshal(raw, &doc)
 					data, err := yaml.Marshal(doc)
@@ -779,6 +784,15 @@ func withSessionApp(cmd *cobra.Command, config *commandConfig, scope configurati
 		}
 		return fn(manager, sessionTarget{s.SessionResponse, s.Apps[i], s.Compute.lines(name)})
 	})
+}
+
+// servingApp is app as session serves it, such as before a deploy that failed, or app itself if session reports no other.
+func servingApp(session protocol.SessionResponse, app protocol.App) protocol.App {
+	i := slices.IndexFunc(session.Releases, func(r protocol.InstalledRelease) bool { return r.Name == app.Name && r.Installed != nil })
+	if i < 0 || app.Inherited {
+		return app
+	}
+	return *session.Releases[i].Installed
 }
 
 func appSource(app protocol.App) string {
