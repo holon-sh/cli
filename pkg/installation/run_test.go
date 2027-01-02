@@ -703,15 +703,19 @@ func TestDeployTypesCallsToAppsOnTheInstallation(t *testing.T) {
 			t.Parallel()
 			synctest.Test(t, func(t *testing.T) {
 				h := newRunHarness(t)
-				doc := descriptorDocument("checkout")
-				meta := &typegen.Metadata{Identity: typegen.Identity{Name: doc["name"].(string), Version: doc["version"].(string)}, Requires: map[string]string{"pokeapi": pinned.Digest}}
+				meta := &typegen.Metadata{Identity: typegen.Identity{Name: "io.github.acme/checkout", Version: "1.4.2"}, Requires: map[string]string{"pokeapi": pinned.Digest}}
 				var production []protocol.App
 				if tc.deployed {
 					production = []protocol.App{{Name: "pokeapi", Remote: &protocol.Remote{URL: "https://pokeapi.example/mcp"}}}
 				}
-				image := publishTypeMetadata(t, h.registry, testRegistry, "checkout", meta, pinned)
-				doc["packages"].([]any)[0].(map[string]any)["identifier"] = image
-				doc["_meta"] = map[string]any{mcpregistry.PublisherMetadata: map[string]any{"sh.holon": map[string]any{"requires": map[string]any{"pokeapi": map[string]any{"url": "https://pokeapi.example/mcp"}}}}}
+				doc := map[string]any{
+					"$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json", "name": meta.Identity.Name, "version": meta.Identity.Version, "description": "Example MCP server",
+					"packages": []any{map[string]any{
+						"registryType": "oci", "identifier": publishTypeMetadata(t, h.registry, "checkout", meta, pinned),
+						"transport": map[string]any{"type": "streamable-http", "url": "http://localhost:3000/mcp"},
+					}},
+					"_meta": map[string]any{mcpregistry.PublisherMetadata: map[string]any{"sh.holon": map[string]any{"requires": map[string]any{"pokeapi": map[string]any{"url": "https://pokeapi.example/mcp"}}}}},
+				}
 				h.registry.onRequest = func(w http.ResponseWriter, r *http.Request) bool {
 					catalog := r.Host == "catalog.example"
 					if catalog {
@@ -719,7 +723,7 @@ func TestDeployTypesCallsToAppsOnTheInstallation(t *testing.T) {
 					}
 					return catalog
 				}
-				args := []string{"deploy", "checkout=https://catalog.example/v0.1/servers/" + url.PathEscape(doc["name"].(string)) + "/versions/" + doc["version"].(string)}
+				args := []string{"deploy", "checkout=https://catalog.example/v0.1/servers/" + url.PathEscape(meta.Identity.Name) + "/versions/" + meta.Identity.Version}
 				if tc.source {
 					root := t.TempDir()
 					testfiles.Write(t, root, pythonApp("checkout", "checkout", `"requires":{"pokeapi":{}}`))
@@ -753,7 +757,7 @@ func TestDeployTypesCallsToAppsOnTheInstallation(t *testing.T) {
 	}
 }
 
-func publishTypeMetadata(t *testing.T, fixture *imageRegistry, registry, repository string, metadata *typegen.Metadata, documents ...*typegen.Document) string {
+func publishTypeMetadata(t *testing.T, fixture *imageRegistry, repository string, metadata *typegen.Metadata, documents ...*typegen.Document) string {
 	t.Helper()
 	own := must(typegen.NewDocument(metadata))(t)
 	layers := []ocispec.Descriptor{fixture.add(repository, "blobs", ociimage.ContractMediaType, own.Data)}
@@ -764,7 +768,7 @@ func publishTypeMetadata(t *testing.T, fixture *imageRegistry, registry, reposit
 	artifact.Platform = &ocispec.Platform{OS: "unknown", Architecture: "unknown"}
 	index := fixture.add(repository, "manifests", ocispec.MediaTypeImageIndex,
 		ociimage.IndexBytes("", []ocispec.Descriptor{fixture.addImage(repository, ocispec.ImageConfig{}, "original image"), artifact}, map[string]string{ociimage.DigestAnnotation: own.Digest}))
-	return registry + "/" + repository + "@" + index.Digest.String()
+	return testRegistry + "/" + repository + "@" + index.Digest.String()
 }
 
 func TestDeployBindings(t *testing.T) {
@@ -927,7 +931,7 @@ func TestDeployBuildsAnAppAfterThoseItCalls(t *testing.T) {
 			Schema:   must(served.Document("worker"))(t).Schema,
 		}
 		h := newRunHarness(t)
-		workerImage := publishTypeMetadata(t, h.registry, testRegistry, "worker", workerMeta)
+		workerImage := publishTypeMetadata(t, h.registry, "worker", workerMeta)
 		root := t.TempDir()
 		testfiles.Write(t, root, map[string]string{
 			"holon.yaml":                 "apps:\n  - name: orders\n    path: apps/orders\n  - name: worker\n    image: " + workerImage + "\n  - name: checkout\n    path: apps/checkout\n  - name: checkout-preview\n    path: apps/checkout\n",
@@ -966,7 +970,7 @@ func TestDeployBuildsAnAppAfterThoseItCalls(t *testing.T) {
 
 		// orders no longer keeps the contract that the image was built with, which may not matter to it.
 		ordersParsed := must(typegen.ParseDocument(ordersDoc))(t)
-		callerImage := publishTypeMetadata(t, h.registry, testRegistry, "caller", &typegen.Metadata{
+		callerImage := publishTypeMetadata(t, h.registry, "caller", &typegen.Metadata{
 			Identity: typegen.Identity{Name: "example.com/caller", Version: "1.0.0"},
 			Requires: map[string]string{"orders": ordersParsed.Digest},
 		}, ordersParsed)
@@ -1121,7 +1125,7 @@ func TestGoAppCallsAnImageOfItsProject(t *testing.T) {
 	project := func(t *testing.T, root string, h *runHarness, contract bool) {
 		image := testRegistry + "/bare@" + h.registry.addImage("bare", ocispec.ImageConfig{}, "original image").Digest.String()
 		if contract {
-			image = publishTypeMetadata(t, h.registry, testRegistry, "worker", stored.Metadata)
+			image = publishTypeMetadata(t, h.registry, "worker", stored.Metadata)
 		}
 		testfiles.Write(t, root, map[string]string{
 			manifestFileName: "apps:\n- name: shop\n  path: shop\n- name: worker\n  image: " + image + "\n",

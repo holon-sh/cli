@@ -756,17 +756,6 @@ func deployedIndex(t *testing.T, registry *imageRegistry, image string) (index o
 	return index
 }
 
-func descriptorDocument(name string) map[string]any {
-	return map[string]any{
-		"$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
-		"name":    "io.github.acme/" + name, "version": "1.4.2", "description": "Example MCP server",
-		"packages": []any{map[string]any{
-			"registryType": "oci", "identifier": "ghcr.io/acme/" + name + "@sha256:" + strings.Repeat("a", 64),
-			"transport": map[string]any{"type": "streamable-http", "url": "http://localhost:3000/mcp"},
-		}},
-	}
-}
-
 // serverJSON is the server.json of an app that has the setting TOKEN, and the members holon of its sh.holon object.
 func serverJSON(name, holon string) string {
 	return `{"name":"io.github.acme/` + name + `","version":"1.0.0","description":"App","_meta":{"` + mcpregistry.PublisherMetadata + `":{"sh.holon":{` + holon + `}}},"packages":[

@@ -114,10 +114,6 @@ func withReload(t *testing.T, ready bool, files []map[string]string, fn func(*te
 	})
 }
 
-func contractWith(tools string) string {
-	return strings.NewReplacer(`"lookup"`, `"lookup_`+tools+`"`, "STORE_URL", "STORE_"+strings.ToUpper(tools), `"description":"alpha"`, `"description":"With `+tools+`"`).Replace(servedContract)
-}
-
 func newReloadFixture(t *testing.T, ready bool, files ...map[string]string) *reloadFixture {
 	t.Helper()
 	h := newRunHarness(t)
@@ -143,7 +139,8 @@ func newReloadFixture(t *testing.T, ready bool, files ...map[string]string) *rel
 			w.WriteHeader(http.StatusServiceUnavailable)
 			return
 		}
-		contract := contractWith(string(running.files["tools.py"]))
+		tools := string(running.files["tools.py"])
+		contract := strings.NewReplacer(`"lookup"`, `"lookup_`+tools+`"`, "STORE_URL", "STORE_"+strings.ToUpper(tools), `"description":"alpha"`, `"description":"With `+tools+`"`).Replace(servedContract)
 		if field := running.files["field.txt"]; field != nil {
 			contract = strings.Replace(contract, `{"type":"object"}`, `{"type":"object","properties":{"`+string(field)+`":{"type":"string"}}}`, 1)
 		}
@@ -603,14 +600,6 @@ func onDisk(t *testing.T, dir string) map[string]string {
 	return tree
 }
 
-func describeArchive(sent sentSource) map[string]string {
-	tree := map[string]string{}
-	for _, entry := range sent.entries {
-		tree[strings.TrimSuffix(entry.Name, "/")] = entry.String()
-	}
-	return tree
-}
-
 func TestDevSyncsSourceArchiveAndSeparatesGenerated(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		f := newReloadFixture(t, true, map[string]string{
@@ -651,7 +640,11 @@ func TestDevSyncsSourceArchiveAndSeparatesGenerated(t *testing.T) {
 			if _, ok := sent.files["holon/config.py"]; !ok || slices.Contains(sent.plan.Generated, "holon/config.py") {
 				t.Errorf("user file holon/config.py mishandled: plan.Generated=%v", sent.plan.Generated)
 			}
-			if tree, disk := describeArchive(sent), onDisk(t, dir); !reflect.DeepEqual(tree, disk) {
+			tree := map[string]string{}
+			for _, entry := range sent.entries {
+				tree[strings.TrimSuffix(entry.Name, "/")] = entry.String()
+			}
+			if disk := onDisk(t, dir); !reflect.DeepEqual(tree, disk) {
 				t.Errorf("step %d: pod holds %q, want %q", i, tree, disk)
 			}
 		}
